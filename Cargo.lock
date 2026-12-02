@@ -4468,7 +4468,7 @@ dependencies = [
 [[package]]
 name = "zsozso-ledger"
 version = "0.1.0"
-source = "git+ssh://git@github.com/ifinta/ledger.git#54b5192a648a535658d0eb751096baf1b4b3ef73"
+source = "git+ssh://git@github.com/ifinta/ledger.git#2e289a72dfac1ac4a46de05e85d2092f7604e35e"
 dependencies = [
  "base64",
  "ed25519-dalek",
