@@ -1,12 +1,14 @@
-// Change this two rows! No other change in this file is a need.
 var MESSAGE_PREFIX = 'GUN_CONNECT';
 var __BASE_PREFIX = '/gun-connect/';
 var APP_NAME = 'gun-connect';
+
+//
+// Change this rows above! No other change in this file is a need.
+
 // The build.sh replaces it with a real APP_VERSION string...
 var APP_VERSION = 'version';
 // Cache version — it is only changes, if a need.
-const CACHE_NAME = APP_VERSION+'-SW-v0.20';
-
+const CACHE_NAME = APP_VERSION+'-SW-v0.23';
 function _ts() {
     const d = new Date();
     return d.getFullYear()
@@ -108,11 +110,11 @@ async function _loadAssets() {
     LOG('_loadAssets: cache/memory miss, loading configuration from local Cache Storage…');
 
     var fetchUrl = __BASE_PREFIX + 'index.html';
-    
+
     try {
         var cache = await caches.open(CACHE_NAME);
         var cachedResp = await cache.match(fetchUrl);
-        
+
         if (!cachedResp) {
             ERR('_loadAssets: CRITICAL — index.html is missing from Cache Storage!');
             throw new Error('Application index.html missing from cache storage.');
@@ -120,7 +122,7 @@ async function _loadAssets() {
 
         var appHtml = await cachedResp.text();
         LOG('_loadAssets: application HTML loaded from cache, size:', appHtml.length, 'chars');
-        
+
         __ASSETS = _extractJson(appHtml);
         LOG('_loadAssets: asset extraction complete. Cache is warm and active. ✓');
     } catch (e) {
@@ -141,7 +143,7 @@ function _serveEmbedded(key) {
     }
     var mime = __ASSETS.mime[key] || 'application/octet-stream';
     LOG('_serveEmbedded: serving', key, '(' + mime + ',', data.length, 'base64 chars)');
-    
+
     // Decompress: base64 → gzip bytes → DecompressionStream → raw bytes
     var gzBuf = _b64ToArrayBuffer(data);
     var ds = new DecompressionStream('gzip');
@@ -197,7 +199,6 @@ self.addEventListener('install', event => {
             return cache.add(fetchUrl);
         }).then(function() {
             LOG('Install: asset pre-caching successful, activating new Service Worker ✓');
-            self.skipWaiting();
         }).catch(function(e) {
             ERR('Install: pre-caching CRITICAL FAILURE —', e.message);
             throw e;
@@ -272,7 +273,7 @@ self.addEventListener('fetch', function(event) {
             })
         );
         return;
-    }    
+    }
 
     // Strip the base prefix to get the embedded-asset key.
     var relative = url.pathname;

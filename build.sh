@@ -40,17 +40,6 @@ fi
 echo "APP_VERSION → ${APP_VERSION}"
 $DRY && exit 0
 
-# ── Sync JS bridge files from library repos ───────────────────────────────────
-if [ -z "${CI:-}" ]; then
-  bash ./sync-bridges.sh
-else
-  echo "CI detected — skipping sync-bridges.sh (bridge files already in repo)"
-fi
-
-# For different builds, patch Dioxus.toml paths to match the right prefix
-sed -i "s|.*base_path =.*|base_path = \"${PREFIX}\"|g" Dioxus.toml
-echo "Patched Dioxus.toml for different (-ghpages for Github Pages) deployments"
-
 # ── 2. Build ──────────────────────────────────────────────────────────────────
 echo "Running: dx build --release --platform web --features web"
 dx build --release --platform web --features web
@@ -75,7 +64,7 @@ cp sw.js manifest.json favicon.ico icon-192.png icon-512.png \
 sed -i "s|.*var APP_VERSION =.*|var APP_VERSION = '${APP_VERSION}';|" "${DIST_DIR}/sw.js"
 echo "Stamped ${DIST_DIR}/sw.js"
 
-sed -i "s|window.__APP_VERSION = '.*'|window.__APP_VERSION = '${APP_VERSION}'|" "${DIST_DIR}/index.html"
+sed -i "s|window.__APP_VERSION = '[^']*'|window.__APP_VERSION = '${APP_VERSION}'|" "${DIST_DIR}/index.html"
 echo "Stamped ${DIST_DIR}/index.html"
 
 # Ensure the generated assets use the current deployment prefix and app labels for both build modes.
