@@ -207,31 +207,27 @@ self.addEventListener('install', event => {
 });
 
 self.addEventListener('activate', event => {
-    LOG('Activate event — cleaning old caches');
-    // 1. Claim clients IMMEDIATELY
-    LOG('Activate: claiming clients immediately');
-    event.waitUntil(self.clients.claim());
+    LOG('Activate event — claiming clients and cleaning old caches');
 
-    // 2. Then proceed with cleanup and notifications
     event.waitUntil(
-        caches.keys().then(keys => {
-            const old = keys.filter(k => k !== CACHE_NAME);
+        self.clients.claim()
+        .then(() => caches.keys())
+        .then(keys => {
+            // kizárólag a saját app korábbi cache verzióit törli):
+            const old = keys.filter(k => k.startsWith(APP_NAME + '-') && k !== CACHE_NAME);
             LOG('Existing caches:', keys, '| Deleting:', old);
             const isUpdate = old.length > 0;
             return Promise.all(old.map(k => {
                 LOG('Activate: deleting cache:', k);
                 return caches.delete(k);
             })).then(() => isUpdate);
-        }).then(isUpdate => {
-            LOG('Old caches deleted, calling clients.claim()');
-            return self.clients.claim().then(() => isUpdate);
-        }).then(isUpdate => {
-            // Only notify clients to reload when we actually replaced an older version.
+        })
+        .then(isUpdate => {
             if (isUpdate) {
                 return self.clients.matchAll({ type: 'window' }).then(clients => {
                     LOG('Activate: sending update notification to', clients.length, 'client(s)');
                     clients.forEach(c => {
-                        c.postMessage({ type: '__'+MESSAGE_PREFIX+'_SW_UPDATED' });
+                        c.postMessage({ type: '__' + MESSAGE_PREFIX + '_SW_UPDATED' });
                         LOG('Activate: notified client', c.id);
                     });
                     LOG('Update detected — notified', clients.length, 'client(s) to reload');
@@ -281,6 +277,9 @@ self.addEventListener('fetch', function(event) {
         relative = relative.substring(__BASE_PREFIX.length);
     } else if (relative.startsWith('/')) {
         relative = relative.substring(1);
+    }
+    if (!relative || relative === '' || relative.endsWith('/')) {
+        relative = 'index.html';
     }
 
     event.respondWith(
