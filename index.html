@@ -26,13 +26,11 @@
     <!-- Passkey (WebAuthn + Web Crypto) bridge -->
     <script src="passkey_bridge.js"></script>
 
+<!-- App version — stamped by build.sh; must precede SW registration -->
+<script>window.__APP_VERSION = 'admin-dev';</script>
+
     <!-- In-app log ring buffer (must load before any console.log calls) -->
     <script src="log_bridge.js"></script>
-
-    <link rel="preload" as="image" href="icon-512.png">
-
-    <!-- App version — stamped by build.sh; must precede SW registration -->
-    <script>window.__APP_VERSION = 'gun-connect-dev';</script>
 </head>
 <body>
     <div id="sw-update-banner" style="display:none; position:fixed; top:0; left:0; width:100%;
@@ -45,7 +43,7 @@
     </div>
 
     <!-- Hints modal shown before refresh -->
-    <div id="hints-modal" style="display:none; position:fixed; inset:0; z-index:99999;
+    <div id="hints-modal" style="display:none; position:fixed; inset:0; z-index:99000;
  background:rgba(0,0,0,0.5); font-family:sans-serif;">
         <div style="position:absolute; top:50%; left:50%; transform:translate(-50%,-50%);
  background:#fff; border-radius:12px; padding:28px 32px; max-width:420px; width:90%;
@@ -96,7 +94,6 @@
                     <ul style="margin:6px 0; padding-left:20px; font-size:0.95em;">
                     <li>Some correction was made in the sPWA Interface. New 404 error handling. bundle.js generate the script into index.html also. sw.js corrected, not yet tested fully.</li>
                     </ul>
-                </div>
                 </div>
                 <br/>
                 Have a nice day!<br/>
