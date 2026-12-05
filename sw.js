@@ -8,7 +8,7 @@ var APP_NAME = 'gun-connect';
 // The build.sh replaces it with a real APP_VERSION string...
 var APP_VERSION = 'version';
 // Cache version — it is only changes, if a need.
-const CACHE_NAME = APP_VERSION+'-SW-v0.23';
+const CACHE_NAME = APP_VERSION+'-SW-v0.23.01';
 function _ts() {
     const d = new Date();
     return d.getFullYear()
@@ -168,22 +168,59 @@ function _escapeHTML(str) {
 function _serve404(message) {
     ERR('_serve404: returning 404 because: ', message);
     var safeMessage = _escapeHTML(message);
+    var safeScope = JSON.stringify(__BASE_PREFIX);
+    var safeCachePrefix = JSON.stringify(APP_VERSION + '-SW-');
+
+    var resetScript = '<script>'
+    + 'document.getElementById("sw-reset-link").addEventListener("click", async function(e) {'
+    + '  e.preventDefault();'
+    + '  var targetUrl = new URL(this.href, window.location.href);'
+    + '  try {'
+    + '    var targetScope = new URL(' + safeScope + ', window.location.origin).href;'
+    + '    if ("serviceWorker" in navigator) {'
+    + '      var regs = await navigator.serviceWorker.getRegistrations();'
+    + '      for (var i = 0; i < regs.length; i++) {'
+    + '        if (regs[i].scope === targetScope || regs[i].scope.startsWith(targetScope)) {'
+    + '          await regs[i].unregister();'
+    + '        }'
+    + '      }'
+    + '    }'
+    + '    if ("caches" in window) {'
+    + '      var keys = await caches.keys();'
+    + '      for (var j = 0; j < keys.length; j++) {'
+    + '        if (keys[j].startsWith(' + safeCachePrefix + ') || keys[j] === ' + JSON.stringify(CACHE_NAME) + ') {'
+    + '          await caches.delete(keys[j]);'
+    + '        }'
+    + '      }'
+    + '    }'
+    + '  } catch (err) { console.error("SW cleanup failed:", err); }'
+    + '  targetUrl.searchParams.set("_sw_reset", Date.now());'
+    + '  window.location.replace(targetUrl.toString());'
+    + '});'
+    + '<\/script>';
+
     var html = '<!DOCTYPE html><html><head><meta charset="UTF-8">'
-        + '<meta name="viewport" content="width=device-width,initial-scale=1.0">'
-        + '<title>404 — Not Found</title>'
-        + '<style>body{display:flex;align-items:center;justify-content:center;height:100vh;margin:0;'
-        + 'font-family:sans-serif;background:#f5f5f5;color:#333;text-align:center}'
-        + 'h1{font-size:4em;margin:0;color:#dc3545}p{color:#666;margin:8px 0}'
-        + 'a{color:#17a2b8;text-decoration:none;font-weight:bold}'
-        + '</style></head><body><div>'
-        + '<h1>404</h1>'
-        + '<p>The requested resource was not found.</p>'
-        + '<p style="font-size:0.85em;font-family:monospace;word-break:break-all">' + safeMessage + '</p>'
-        + '<p style="margin-top:24px"><a href="./">← Back to app</a></p>'
-        + '</div></body></html>';
+    + '<meta name="viewport" content="width=device-width,initial-scale=1.0">'
+    + '<title>404 — Not Found</title>'
+    + '<style>body{display:flex;align-items:center;justify-content:center;height:100vh;margin:0;'
+    + 'font-family:sans-serif;background:#f5f5f5;color:#333;text-align:center}'
+    + 'h1{font-size:4em;margin:0;color:#dc3545}p{color:#666;margin:8px 0}'
+    + 'a{color:#17a2b8;text-decoration:none;font-weight:bold;cursor:pointer}'
+    + '</style></head><body><div>'
+    + '<h1>404</h1>'
+    + '<p>The requested resource was not found.</p>'
+    + '<p style="font-size:0.85em;font-family:monospace;word-break:break-all">' + safeMessage + '</p>'
+    + '<p style="margin-top:24px"><a id="sw-reset-link" href="' + __BASE_PREFIX + '">← Back to app</a></p>'
+    + '</div>'
+    + resetScript
+    + '</body></html>';
+
     return new Response(html, {
         status: 404,
-        headers: { 'Content-Type': 'text/html; charset=utf-8' }
+        headers: {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-store, no-cache, must-revalidate'
+        }
     });
 }
 
