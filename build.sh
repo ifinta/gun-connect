@@ -70,7 +70,7 @@ node bundle.js "${DIST_DIR}" deploy "${PREFIX}"
 
 echo ""
 echo "Copying icons and manifest file to deploy folder"
-cp manifest.json favicon.ico icon-192.png icon-512.png "deploy/${PREFIX}/"
+cp manifest.json favicon.ico icon-192.png "deploy/${PREFIX}/"
 
 echo ""
 echo "✓ Build complete — APP_VERSION: ${APP_VERSION}"
