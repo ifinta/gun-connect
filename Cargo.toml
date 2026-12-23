@@ -12,7 +12,7 @@ web = ["dioxus/web", "dep:web-sys", "dep:wasm-bindgen", "dep:js-sys", "dep:gloo-
 dioxus = "=0.7.6"
 
 # === Library crates ===
-zsozso-common = { git = "ssh://git@github.com/ifinta/zsozso-common.git" }
+zsozso-common = { git = "ssh://git@github.com/ifinta/zsozso-common.git", features = ["ui"] }
 zsozso-db = { git = "ssh://git@github.com/ifinta/db.git" }
 zsozso-ledger = { git = "ssh://git@github.com/ifinta/ledger.git" }
 zsozso-store = { git = "ssh://git@github.com/ifinta/store.git" }

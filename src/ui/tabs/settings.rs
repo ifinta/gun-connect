@@ -3,7 +3,7 @@ use qrcode::{QrCode, render::svg};
 use crate::ui::state::WalletState;
 use crate::ui::controller::AppController;
 use crate::ui::i18n::UiI18n;
-use zsozso_common::Language;
+use zsozso_common::ui::LanguageSelector;
 use zsozso_ledger::{Ledger, NetworkEnvironment, StellarLedger};
 
 /// Check if running on localhost.
@@ -14,17 +14,7 @@ fn is_localhost() -> bool {
 }
 
 pub fn render_settings_tab(s: WalletState, ctrl: AppController, i18n: &dyn UiI18n) -> Element {
-    let lang = *s.language.read();
     let on_localhost = is_localhost();
-
-    let lang_value = match lang {
-        Language::English => "en",
-        Language::Hungarian => "hu",
-        Language::French => "fr",
-        Language::German => "de",
-        Language::Spanish => "es",
-        _ => "en",
-    };
 
     rsx! {
         // ── 1. Biometric / PIN Code ─────────────────────────────────────
@@ -81,15 +71,8 @@ pub fn render_settings_tab(s: WalletState, ctrl: AppController, i18n: &dyn UiI18
         }
 
         // ── 2. Language Selector (full width) ───────────────────────────
-        select {
-            style: "width: 100%; padding: 12px; border: 1px solid #17a2b8; border-radius: 8px; font-weight: bold; cursor: pointer; color: #17a2b8; background: white; font-size: 1em; margin-bottom: 20px; box-sizing: border-box;",
-            value: "{lang_value}",
-            onchange: move |evt| ctrl.set_language(&evt.value()),
-            option { value: "en", selected: lang == Language::English, "English" }
-            option { value: "hu", selected: lang == Language::Hungarian, "Magyar" }
-            option { value: "fr", selected: lang == Language::French, "Français" }
-            option { value: "de", selected: lang == Language::German, "Deutsch" }
-            option { value: "es", selected: lang == Language::Spanish, "Español" }
+        LanguageSelector {
+            language: s.language,
         }
 
         // ── 3. Testnet Key Section ──────────────────────────────────────

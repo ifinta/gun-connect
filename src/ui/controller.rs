@@ -96,19 +96,6 @@ impl AppController {
         log(&i18n.clipboard_cleared().to_string());
     }
 
-    pub fn set_language(&self, code: &str) {
-        use zsozso_common::Language;
-        let lang = match code {
-            "hu" => Language::Hungarian,
-            "fr" => Language::French,
-            "de" => Language::German,
-            "es" => Language::Spanish,
-            _ => Language::English,
-        };
-        let mut language = self.s.language;
-        language.set(lang);
-    }
-
     /// Save the GUN relay URL to the graph database.
     pub fn save_gun_relay_action(&self) {
         let relay_url = self.s.gun_relay_url.read().clone();
