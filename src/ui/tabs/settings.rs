@@ -71,10 +71,8 @@ pub fn render_settings_tab(s: WalletState, ctrl: AppController, i18n: &dyn UiI18
         }
 
         // ── 2. Language Selector (full width) ───────────────────────────
-        style { ".settings-lang-select {{ width: 100%; padding: 12px; border: 1px solid #17a2b8; border-radius: 8px; font-weight: bold; cursor: pointer; color: #17a2b8; background: white; font-size: 1em; margin-bottom: 20px; box-sizing: border-box; }}" }
         LanguageSelector {
             language: s.language,
-            class: "settings-lang-select",
         }
 
         // ── 3. Testnet Key Section ──────────────────────────────────────
