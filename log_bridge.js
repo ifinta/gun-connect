@@ -264,6 +264,114 @@
         }
     }
 
+    // ── Cross-app WebRTC Log Sync helpers (IndexedDB) ──
+
+    function entryDedupKey(entry) {
+        return String(entry.time || 0)
+            + '\0' + String(entry.app || '')
+            + '\0' + String(entry.line || '');
+    }
+
+    async function exportAllLogs() {
+        await pullSwLogs();
+        try {
+            const db = await openDb();
+            const entries = await new Promise(function(resolve, reject) {
+                const tx = db.transaction(STORE, 'readonly');
+                const req = tx.objectStore(STORE).getAll();
+                req.onsuccess = function() {
+                    const rows = Array.isArray(req.result) ? req.result : [];
+                    rows.sort(function(a, b) {
+                        const at = typeof a.time === 'number' ? a.time : 0;
+                        const bt = typeof b.time === 'number' ? b.time : 0;
+                        if (at !== bt) return at - bt;
+                        const aid = typeof a.id === 'number' ? a.id : 0;
+                        const bid = typeof b.id === 'number' ? b.id : 0;
+                        return aid - bid;
+                    });
+                    resolve(rows.map(function(r) {
+                        return {
+                            id: r.id,
+                            app: r.app || '',
+                            level: r.level || 'LOG',
+                            line: String(r.line || ''),
+                            time: typeof r.time === 'number' ? r.time : 0,
+                        };
+                    }));
+                };
+                req.onerror = function() { reject(req.error); };
+            });
+            return { appName: APP_NAME, entries: entries };
+        } catch (_) {
+            return { appName: APP_NAME, entries: [] };
+        }
+    }
+
+    async function importLogs(entries) {
+        if (!Array.isArray(entries) || entries.length === 0) return 0;
+        try {
+            const db = await openDb();
+            const inserted = await new Promise(function(resolve, reject) {
+                const tx = db.transaction(STORE, 'readwrite');
+                const os = tx.objectStore(STORE);
+                const getAllReq = os.getAll();
+                let count = 0;
+
+                getAllReq.onsuccess = function() {
+                    const existing = Array.isArray(getAllReq.result) ? getAllReq.result : [];
+                    const seen = new Set();
+                    for (let i = 0; i < existing.length; i++) {
+                        seen.add(entryDedupKey(existing[i]));
+                    }
+                    for (let i = 0; i < entries.length; i++) {
+                        const e = entries[i];
+                        if (!e || typeof e !== 'object') continue;
+                        const normalized = {
+                            app: String(e.app || ''),
+                            level: String(e.level || 'LOG'),
+                            line: String(e.line || ''),
+                            time: typeof e.time === 'number' ? e.time : 0,
+                        };
+                        const key = entryDedupKey(normalized);
+                        if (seen.has(key)) continue;
+                        seen.add(key);
+                        os.add(normalized);
+                        count += 1;
+                    }
+                };
+                getAllReq.onerror = function() { reject(getAllReq.error); };
+                tx.oncomplete = function() { resolve(count); };
+                tx.onerror = function() { reject(tx.error); };
+            });
+            trimDbIfNeeded();
+            return inserted;
+        } catch (_) {
+            return 0;
+        }
+    }
+
+    async function deleteLogsByIds(ids) {
+        if (!Array.isArray(ids) || ids.length === 0) return 0;
+        try {
+            const db = await openDb();
+            return await new Promise(function(resolve, reject) {
+                let queued = 0;
+                const tx = db.transaction(STORE, 'readwrite');
+                const os = tx.objectStore(STORE);
+                for (let i = 0; i < ids.length; i++) {
+                    const id = ids[i];
+                    if (id === null || id === undefined) continue;
+                    os.delete(id);
+                    queued += 1;
+                }
+                tx.oncomplete = function() { resolve(queued); };
+                tx.onerror = function() { reject(tx.error); };
+            });
+        } catch (_) {
+            return 0;
+        }
+    }
+
     const versionRe = new RegExp('\\b(' + escapeRegex(APP_NAME) + '-[\\w.-]+)\\b');
 
     window[WINDOW_LOG_API] = {
@@ -288,6 +396,15 @@
         },
         save: function() {
             return saveLogs();
+        },
+        exportAllLogs: function() {
+            return exportAllLogs();
+        },
+        importLogs: function(entries) {
+            return importLogs(entries);
+        },
+        deleteLogsByIds: function(ids) {
+            return deleteLogsByIds(ids);
         },
         version: function() {
             for (let i = buffer.length - 1; i >= 0; i--) {

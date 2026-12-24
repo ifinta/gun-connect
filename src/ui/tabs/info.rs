@@ -4,6 +4,7 @@ use crate::ui::controller::AppController;
 use crate::ui::i18n::UiI18n;
 use crate::ui::actions::MAX_RELAYS;
 use crate::app_version;
+use zsozso_common::ui::P2pConnectButton;
 
 pub fn render_info_tab(s: WalletState, ctrl: AppController, i18n: &dyn UiI18n) -> Element {
     let ver = app_version();
@@ -19,6 +20,14 @@ pub fn render_info_tab(s: WalletState, ctrl: AppController, i18n: &dyn UiI18n) -
         if !ver.is_empty() {
             p { style: "margin-top: 12px; font-size: 0.7em; color: #999;",
                 "{i18n.info_version(ver)}"
+            }
+        }
+
+        // ── Offline P2P Log Sync (WebRTC) ───────────────────────────
+        div { style: "margin-top: 16px;",
+            P2pConnectButton {
+                language: s.language,
+                log_bridge: "__gun_connect_log".to_string(),
             }
         }
 
