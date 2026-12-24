@@ -4286,6 +4286,7 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 [[package]]
 name = "zsozso-common"
 version = "0.1.0"
+source = "git+ssh://git@github.com/ifinta/zsozso-common.git#aa27e0ccfde21ceb408d6a13caa2dd426436d52f"
 dependencies = [
  "dioxus",
  "gloo-timers",
