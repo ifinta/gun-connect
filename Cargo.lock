@@ -4286,11 +4286,12 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 [[package]]
 name = "zsozso-common"
 version = "0.1.0"
-source = "git+ssh://git@github.com/ifinta/zsozso-common.git#aa27e0ccfde21ceb408d6a13caa2dd426436d52f"
+source = "git+ssh://git@github.com/ifinta/zsozso-common.git#d6fcefdd40b746f872cdf81c3fff085ca45ecc1a"
 dependencies = [
  "dioxus",
  "gloo-timers",
  "js-sys",
+ "qrcode",
  "serde",
  "serde_json",
  "wasm-bindgen",
