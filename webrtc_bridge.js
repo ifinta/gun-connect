@@ -197,6 +197,17 @@
     var currentState = "disconnected"; // "disconnected" | "waiting" | "connected"
     var currentRole = "none";          // "none" | "initiator" | "responder"
     var lastTeardownReason = null;
+    var MAX_CHUNK_CAP_BYTES = 16384;
+    var DEFAULT_SCTP_MAX_BYTES = 65536;
+    var BACKPRESSURE_HIGH_WATER_BYTES = 65536;
+    var BACKPRESSURE_DRAIN_TIMEOUT_MS = 1000;
+
+    var lastSentBytes = 0;
+    var txCount = 0;
+    var txBytes = 0;
+    var maxBuffered = 0;
+    var rxCount = 0;
+    var rxBytes = 0;
     var heartbeatTimer = null;
     var lastAliveMs = 0;
     var channelOpenedAtMs = null;
@@ -218,11 +229,66 @@
         lastTeardownReason: null,
     };
 
+    function utf8ByteLength(str) {
+        if (typeof TextEncoder === "function") {
+            return new TextEncoder().encode(str).length;
+        }
+        try {
+            return unescape(encodeURIComponent(str)).length;
+        } catch (_) {
+            return str.length;
+        }
+    }
+
+    function getSctpMaxMessageSize() {
+        return (
+            currentPc &&
+            currentPc.sctp &&
+            typeof currentPc.sctp.maxMessageSize === "number" &&
+            currentPc.sctp.maxMessageSize > 0
+        )
+            ? currentPc.sctp.maxMessageSize
+            : null;
+    }
+
+    function getMaxChunkBytes() {
+        var sctpMax = getSctpMaxMessageSize() || DEFAULT_SCTP_MAX_BYTES;
+        return Math.min(MAX_CHUNK_CAP_BYTES, Math.floor(sctpMax * 0.5));
+    }
+
+    function candidateKindHistogram(candidates) {
+        if (!candidates || candidates.length === 0) return "none";
+        var shortNames = {
+            "mycelium-v6": "myc",
+            "ipv4": "v4",
+            "ipv6": "v6",
+            "mdns": "mdns",
+            "loopback": "lo",
+        };
+        var counts = {};
+        var order = [];
+        for (var i = 0; i < candidates.length; i++) {
+            var key = shortNames[candidates[i].kind] || candidates[i].kind || "unknown";
+            if (counts[key] === undefined) {
+                counts[key] = 0;
+                order.push(key);
+            }
+            counts[key] += 1;
+        }
+        return order.map(function (k) { return k + ":" + counts[k]; }).join(",");
+    }
+
     function resetMetrics(connId, role, preferMyceliumV6) {
         gatheredCandidates = [];
         connectStartMs = null;
         channelOpenedAtMs = null;
         txStartMs = null;
+        lastSentBytes = 0;
+        txCount = 0;
+        txBytes = 0;
+        maxBuffered = 0;
+        rxCount = 0;
+        rxBytes = 0;
         phaseMetrics = {
             connId: connId,
             role: role || "none",
@@ -265,6 +331,7 @@
 
     if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
         document.addEventListener("visibilitychange", function () {
+            if (currentState === "disconnected" && currentConnId === 0) return;
             var sinceOpen = channelOpenedAtMs != null ? Math.round(nowMs() - channelOpenedAtMs) + "ms" : "n/a";
             var buffered = currentDc ? currentDc.bufferedAmount : "n/a";
             logInfo(
@@ -433,7 +500,9 @@
             try { pc.close(); } catch (_) {}
         }
         if (reason || currentState !== "disconnected" || currentRole !== "none") {
-            setState("disconnected", "none", reason || null);
+            var rxSummary = rxCount > 0 ? " rxCount=" + rxCount + " rxBytes=" + rxBytes : "";
+            var detail = (reason || "closed") + rxSummary;
+            setState("disconnected", "none", detail);
         }
         return true;
     }
@@ -459,6 +528,7 @@
                 " state=" + pc.iceGatheringState +
                 " preferMyceliumV6=" + useMycelium +
                 " candidates=" + gatheredCandidates.length +
+                " kinds=" + candidateKindHistogram(gatheredCandidates) +
                 " myceliumActive=" + hasMycelium +
                 " selected=[" + formatCandidate(best) + "]"
             );
@@ -517,7 +587,6 @@
                 if (!info) return;
 
                 gatheredCandidates.push(info);
-                logInfo("cand[" + gatheredCandidates.length + "]: " + formatCandidate(info));
 
                 if (useMycelium && info.isMycelium && myceliumTimer === null) {
                     // Brief settle so pc.localDescription.sdp includes the 400::/7 candidate.
@@ -568,8 +637,8 @@
                 logInfo("iceConnectionState=disconnected (waiting for recovery)");
                 return;
             }
-            logInfo("iceConnectionState=" + iceState);
             if (iceState === "failed" || iceState === "closed") {
+                logInfo("iceConnectionState=" + iceState);
                 teardown("ice " + iceState, myConnId);
             }
         };
@@ -581,8 +650,8 @@
                 logInfo("connectionState=disconnected (waiting for recovery)");
                 return;
             }
-            logInfo("connectionState=" + connState);
             if (connState === "failed" || connState === "closed") {
+                logInfo("connectionState=" + connState);
                 teardown("peer connection " + connState, myConnId);
             }
         };
@@ -598,22 +667,25 @@
         if (connectStartMs != null) {
             phaseMetrics.connectMs = roundMs(channelOpenedAtMs - connectStartMs);
         }
+        currentState = "connected";
+        var sctpMax = getSctpMaxMessageSize();
         logInfo(
-            label +
+            "state=connected role=" + currentRole +
             " connId=" + myConnId +
+            " (" + label + ")" +
             " connectMs=" + phaseMetrics.connectMs +
             " gatherMs=" + phaseMetrics.gatherMs +
             " preferMyceliumV6=" + phaseMetrics.preferMyceliumV6 +
+            " sctpMaxMessageSize=" + (sctpMax != null ? sctpMax : "unknown") +
+            " maxChunkBytes=" + getMaxChunkBytes() +
             " selected=[" + (phaseMetrics.selectedCandidate || "none") + "]"
         );
-        setState("connected", currentRole, label);
         startHeartbeat(dc);
     }
 
     function attachDataChannel(pc, dc, myConnId) {
         if (pc !== currentPc || myConnId !== currentConnId) return;
         currentDc = dc;
-        logInfo("DataChannel attached: connId=" + myConnId + ", label=" + dc.label + ", readyState=" + dc.readyState);
 
         dc.onopen = function () {
             if (dc !== currentDc || myConnId !== currentConnId) return;
@@ -627,9 +699,27 @@
 
         dc.onerror = function (evt) {
             if (dc !== currentDc || myConnId !== currentConnId) return;
-            var detail = (evt && evt.error && evt.error.message) || (evt && evt.message) || "datachannel error";
-            logError("DataChannel error: " + detail);
-            teardown("channel error: " + detail, myConnId);
+            var rtcErr = evt && evt.error;
+            var name = (rtcErr && rtcErr.name) || (evt && evt.type) || "unknown";
+            var detail = (rtcErr && rtcErr.message) || (evt && evt.message) || "datachannel error";
+            var errorDetail = (rtcErr && rtcErr.errorDetail) || "none";
+            var sctpCauseCode = (rtcErr && rtcErr.sctpCauseCode != null) ? rtcErr.sctpCauseCode : "none";
+            var sctpMax = getSctpMaxMessageSize();
+            var buffered = dc ? dc.bufferedAmount : "n/a";
+            logError(
+                "DataChannel error: name=" + name +
+                " detail=" + detail +
+                " errorDetail=" + errorDetail +
+                " sctpCauseCode=" + sctpCauseCode +
+                " lastSentBytes=" + lastSentBytes +
+                " sctpMaxMessageSize=" + (sctpMax != null ? sctpMax : "unknown") +
+                " bufferedAmount=" + buffered
+            );
+            teardown(
+                "channel error: " + detail +
+                (errorDetail !== "none" ? " (" + errorDetail + ")" : ""),
+                myConnId
+            );
         };
 
         dc.onmessage = function (evt) {
@@ -652,7 +742,8 @@
                 return;
             }
             inbox.push(text);
-            logInfo("rx: " + text.length + "B");
+            rxCount += 1;
+            rxBytes += utf8ByteLength(text);
         };
 
         if (dc.readyState === "open") {
@@ -776,7 +867,6 @@
             connectStartMs = nowMs();
             setState("waiting", "initiator", "accepting answer from " + payload.senderId.slice(0, 8));
             await currentPc.setRemoteDescription({ type: "answer", sdp: payload.sdp });
-            logInfo("Remote answer accepted (connId=" + myConnId + ")");
             return true;
         } catch (e) {
             var msg = e && e.message ? e.message : String(e);
@@ -786,18 +876,42 @@
         }
     }
 
-    function sendMessage(text) {
-        if (!currentDc || currentDc.readyState !== "open") {
+    async function sendMessage(text) {
+        function notOpenError() {
             var stateLabel = currentDc ? currentDc.readyState : "none";
             var err = "DataChannel is not open (state=" + stateLabel +
                 ", connId=" + currentConnId +
                 (lastTeardownReason ? ", lastTeardown=" + lastTeardownReason : "") + ")";
             logError("sendMessage failed: " + err);
-            throw new Error(err);
+            return new Error(err);
         }
+
+        if (!currentDc || currentDc.readyState !== "open") {
+            throw notOpenError();
+        }
+        var dc = currentDc;
+        var myConnId = currentConnId;
+
+        if (dc.bufferedAmount > BACKPRESSURE_HIGH_WATER_BYTES) {
+            logInfo(
+                "backpressure: waiting drain connId=" + myConnId +
+                " bufferedAmount=" + dc.bufferedAmount
+            );
+            await waitForDrain(myConnId, BACKPRESSURE_DRAIN_TIMEOUT_MS);
+            if (dc !== currentDc || myConnId !== currentConnId || dc.readyState !== "open") {
+                throw notOpenError();
+            }
+        }
+
         var payload = String(text == null ? "" : text);
-        currentDc.send(payload);
-        logInfo("tx: " + payload.length + "B bufferedAmount=" + currentDc.bufferedAmount);
+        var byteLen = utf8ByteLength(payload);
+        lastSentBytes = byteLen;
+        dc.send(payload);
+        txCount += 1;
+        txBytes += byteLen;
+        if (dc.bufferedAmount > maxBuffered) {
+            maxBuffered = dc.bufferedAmount;
+        }
         return true;
     }
 
@@ -832,6 +946,14 @@
             myceliumActive: phaseMetrics.myceliumActive,
             selectedCandidate: phaseMetrics.selectedCandidate,
             lastTeardownReason: lastTeardownReason,
+            lastSentBytes: lastSentBytes,
+            txCount: txCount,
+            txBytes: txBytes,
+            maxBuffered: maxBuffered,
+            rxCount: rxCount,
+            rxBytes: rxBytes,
+            sctpMaxMessageSize: getSctpMaxMessageSize(),
+            maxChunkBytes: getMaxChunkBytes(),
             bufferedAmount: currentDc ? currentDc.bufferedAmount : 0,
         };
     }
@@ -852,6 +974,9 @@
             " txMs=" + phaseMetrics.txMs +
             " connectMs=" + phaseMetrics.connectMs +
             " gatherMs=" + phaseMetrics.gatherMs +
+            " txCount=" + txCount +
+            " txBytes=" + txBytes +
+            " maxBuffered=" + maxBuffered +
             " bufferedAmount=" + (currentDc ? currentDc.bufferedAmount : 0)
         );
     }
@@ -983,6 +1108,7 @@
         pollMessages: pollMessages,
         getStatus: getStatus,
         getSenderId: getSenderId,
+        getMaxChunkBytes: getMaxChunkBytes,
         getMetrics: getMetrics,
         markTxStart: markTxStart,
         markTxDone: markTxDone,
