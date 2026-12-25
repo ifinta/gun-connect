@@ -17,6 +17,14 @@ pub fn render_settings_tab(s: WalletState, ctrl: AppController, i18n: &dyn UiI18
     let on_localhost = is_localhost();
 
     rsx! {
+        // ── 0. Offline P2P Sync (WebRTC) ────────────────────────────────
+        div { style: "margin-bottom: 20px;",
+            P2pConnectButton {
+                language: s.language,
+                log_bridge: "__gun_connect_log".to_string(),
+            }
+        }
+
         // ── 1. Biometric / PIN Code ─────────────────────────────────────
         if on_localhost {
             // Localhost: simple PIN code input
@@ -142,14 +150,6 @@ pub fn render_settings_tab(s: WalletState, ctrl: AppController, i18n: &dyn UiI18
                         }
                     }
                 }
-            }
-        }
-
-        // ── 6. Offline P2P Sync (WebRTC) ────────────────────────────────
-        div { style: "margin-top: 16px;",
-            P2pConnectButton {
-                language: s.language,
-                log_bridge: "__gun_connect_log".to_string(),
             }
         }
     }
