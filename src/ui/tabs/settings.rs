@@ -3,7 +3,7 @@ use qrcode::{QrCode, render::svg};
 use crate::ui::state::WalletState;
 use crate::ui::controller::AppController;
 use crate::ui::i18n::UiI18n;
-use zsozso_common::ui::LanguageSelector;
+use zsozso_common::ui::{LanguageSelector, P2pConnectButton};
 use zsozso_ledger::{Ledger, NetworkEnvironment, StellarLedger};
 
 /// Check if running on localhost.
@@ -142,6 +142,14 @@ pub fn render_settings_tab(s: WalletState, ctrl: AppController, i18n: &dyn UiI18
                         }
                     }
                 }
+            }
+        }
+
+        // ── 6. Offline P2P Sync (WebRTC) ────────────────────────────────
+        div { style: "margin-top: 16px;",
+            P2pConnectButton {
+                language: s.language,
+                log_bridge: "__gun_connect_log".to_string(),
             }
         }
     }

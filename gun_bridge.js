@@ -318,6 +318,200 @@
         }
     }
 
+    /**
+     * Merge a source node into a target node map using GunDB HAM state timestamps
+     * when present so newer field writes always win.
+     * @param {Object} targetGraph - Mutable destination graph map
+     * @param {string} soul - Node soul identifier
+     * @param {Object} node - Incoming GunDB node
+     * @returns {boolean} - True if any field in targetGraph was added or updated
+     */
+    function _mergeNodeIntoMap(targetGraph, soul, node) {
+        if (!node || typeof node !== "object") return false;
+        var existing = targetGraph[soul];
+        if (!existing || typeof existing !== "object") {
+            targetGraph[soul] = JSON.parse(JSON.stringify(node));
+            return true;
+        }
+        var inStates = (node._ && node._[">"]) || {};
+        var exStates = (existing._ && existing._[">"]) || {};
+        var changed = false;
+        for (var key in node) {
+            if (!node.hasOwnProperty(key) || key === "_") continue;
+            var inState = typeof inStates[key] === "number" ? inStates[key] : -1;
+            var exState = typeof exStates[key] === "number" ? exStates[key] : -1;
+            if (!existing.hasOwnProperty(key) || inState > exState || (inState === -1 && exState === -1 && JSON.stringify(existing[key]) !== JSON.stringify(node[key]))) {
+                existing[key] = node[key];
+                if (!existing._ || typeof existing._ !== "object") {
+                    existing._ = { "#": soul, ">": {} };
+                }
+                if (!existing._[">"] || typeof existing._[">"] !== "object") {
+                    existing._[">"] = {};
+                }
+                if (inState >= 0) {
+                    existing._[">"][key] = inState;
+                }
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
+    /**
+     * Read all persisted GunDB nodes from localStorage (using Gun's prefix).
+     * @returns {Object} - Graph object keyed by soul
+     */
+    function _readPersistedGunGraph() {
+        var merged = {};
+        if (typeof localStorage === "undefined") return merged;
+        var prefixes = [];
+        var optFile = _gun && _gun._ && _gun._.opt && _gun._.opt.file;
+        if (typeof optFile === "string" && optFile) {
+            prefixes.push(optFile);
+        }
+        if (prefixes.indexOf("gun/") === -1) {
+            prefixes.push("gun/");
+        }
+        for (var i = 0; i < prefixes.length; i++) {
+            try {
+                var raw = localStorage.getItem(prefixes[i]);
+                if (!raw) continue;
+                var parsed = JSON.parse(raw);
+                if (!parsed || typeof parsed !== "object") continue;
+                for (var soul in parsed) {
+                    if (!parsed.hasOwnProperty(soul)) continue;
+                    _mergeNodeIntoMap(merged, soul, parsed[soul]);
+                }
+            } catch (e) {
+                console.log("[gun_bridge._readPersistedGunGraph] parse skipped for", prefixes[i], e.message || e);
+            }
+        }
+        return merged;
+    }
+
+    /**
+     * Ensure a local offline Gun instance exists when importing/exporting without a relay.
+     * @returns {GunInstance|null}
+     */
+    function _ensureGun() {
+        if (!_gun && typeof Gun === "function") {
+            _gun = Gun({ peers: [] });
+        }
+        return _gun;
+    }
+
+    /**
+     * Export the full local GunDB graph (persisted localStorage merged with in-memory graph),
+     * preserving Gun `_` CRDT state metadata and SEA signatures.
+     * @returns {Promise<{graph: Object, nodeCount: number}>}
+     */
+    async function exportGunGraph() {
+        var merged = _readPersistedGunGraph();
+        if (_gun && _gun._ && _gun._.graph) {
+            var memGraph = _gun._.graph;
+            for (var soul in memGraph) {
+                if (!memGraph.hasOwnProperty(soul)) continue;
+                _mergeNodeIntoMap(merged, soul, memGraph[soul]);
+            }
+        }
+        var nodeCount = Object.keys(merged).length;
+        console.log("[gun_bridge.exportGunGraph] exported nodes=", nodeCount);
+        return { graph: merged, nodeCount: nodeCount };
+    }
+
+    /**
+     * Import an incoming GunDB graph payload into the local Gun instance so
+     * GunDB's HAM CRDT timestamps and SEA signatures reconcile automatically.
+     * @param {Object|string} graphPayload - Either `{ graph: { [soul]: node } }` or `{ [soul]: node }`
+     * @returns {Promise<number>} - Number of new or updated nodes merged
+     */
+    async function importGunGraph(graphPayload) {
+        if (!graphPayload) return 0;
+        var payload = graphPayload;
+        if (typeof payload === "string") {
+            payload = JSON.parse(payload);
+        }
+        var incoming = (payload && typeof payload === "object" && payload.graph && typeof payload.graph === "object")
+            ? payload.graph
+            : payload;
+        if (!incoming || typeof incoming !== "object") return 0;
+
+        var gun = _ensureGun();
+        if (!gun) {
+            console.log("[gun_bridge.importGunGraph] ERROR: Gun not loaded");
+            return 0;
+        }
+
+        // Snapshot current graph to measure how many souls actually advance/insert
+        var baseline = _readPersistedGunGraph();
+        if (gun._ && gun._.graph) {
+            for (var bs in gun._.graph) {
+                if (!gun._.graph.hasOwnProperty(bs)) continue;
+                _mergeNodeIntoMap(baseline, bs, gun._.graph[bs]);
+            }
+        }
+
+        var crdtPut = {};
+        var plainPut = [];
+        var mergedCount = 0;
+
+        for (var soul in incoming) {
+            if (!incoming.hasOwnProperty(soul)) continue;
+            var node = incoming[soul];
+            if (!node || typeof node !== "object") continue;
+
+            if (_mergeNodeIntoMap(baseline, soul, node)) {
+                mergedCount += 1;
+            }
+
+            if (node._ && typeof node._ === "object" && node._[">"]) {
+                // Ensure soul reference matches key so Gun CRDT + SEA verification match cleanly
+                var copy = JSON.parse(JSON.stringify(node));
+                if (!copy._["#"]) copy._["#"] = soul;
+                crdtPut[soul] = copy;
+            } else {
+                var fields = {};
+                for (var fk in node) {
+                    if (!node.hasOwnProperty(fk) || fk === "_") continue;
+                    fields[fk] = node[fk];
+                }
+                plainPut.push({ soul: soul, fields: fields });
+            }
+        }
+
+        var crdtSouls = Object.keys(crdtPut);
+        if (crdtSouls.length > 0) {
+            // Ingest through Gun's CRDT pipeline so HAM state timestamps and SEA signatures reconcile
+            if (gun._ && gun._.root && typeof gun._.root.on === "function") {
+                gun._.root.on("in", { put: crdtPut });
+            } else if (typeof gun.on === "function") {
+                gun.on("in", { put: crdtPut });
+            } else {
+                for (var ci = 0; ci < crdtSouls.length; ci++) {
+                    var cs = crdtSouls[ci];
+                    gun.get(cs).put(crdtPut[cs]);
+                }
+            }
+        }
+
+        for (var pi = 0; pi < plainPut.length; pi++) {
+            gun.get(plainPut[pi].soul).put(plainPut[pi].fields);
+        }
+
+        // Persist reconciled graph to localStorage immediately when available
+        if (typeof localStorage !== "undefined" && (crdtSouls.length > 0 || plainPut.length > 0)) {
+            try {
+                var storeKey = (gun._ && gun._.opt && gun._.opt.file) || "gun/";
+                localStorage.setItem(storeKey, JSON.stringify(baseline));
+            } catch (e) {
+                console.log("[gun_bridge.importGunGraph] localStorage persist warning:", e.message || e);
+            }
+        }
+
+        console.log("[gun_bridge.importGunGraph] merged=", mergedCount, "crdt=", crdtSouls.length, "plain=", plainPut.length);
+        return mergedCount;
+    }
+
     // Expose on window
     window.__gun_bridge = {
         init: init,
@@ -330,5 +524,7 @@
         off: off,
         dump: dump,
         checkRelay: checkRelay,
+        exportGunGraph: exportGunGraph,
+        importGunGraph: importGunGraph,
     };
 })();
