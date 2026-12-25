@@ -202,7 +202,8 @@
         origErr.apply(console, arguments);
     };
 
-    function pullSwLogs() {
+    function pullSwLogs(timeoutMs) {
+        const waitMs = (typeof timeoutMs === 'number' && timeoutMs > 0) ? timeoutMs : 1500;
         if (!navigator.serviceWorker || !navigator.serviceWorker.controller) {
             return Promise.resolve();
         }
@@ -221,7 +222,7 @@
                 };
                 navigator.serviceWorker.controller.postMessage({ type: 'GET_LOGS' }, [ch.port2]);
                 // Safety: if SW never answers, don't hang reads.
-                setTimeout(done, 1500);
+                setTimeout(done, waitMs);
             } catch (_) { done(); }
         });
     }
@@ -272,8 +273,8 @@
             + '\0' + String(entry.line || '');
     }
 
-    async function exportAllLogs() {
-        await pullSwLogs();
+    async function exportAllLogs(swTimeoutMs) {
+        await pullSwLogs(swTimeoutMs);
         try {
             const db = await openDb();
             const entries = await new Promise(function(resolve, reject) {
@@ -397,8 +398,8 @@
         save: function() {
             return saveLogs();
         },
-        exportAllLogs: function() {
-            return exportAllLogs();
+        exportAllLogs: function(swTimeoutMs) {
+            return exportAllLogs(swTimeoutMs);
         },
         importLogs: function(entries) {
             return importLogs(entries);

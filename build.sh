@@ -59,6 +59,9 @@ cp sw.js manifest.json favicon.ico icon-192.png icon-512.png \
    qr_scanner_bridge.js zxing_reader.js zxing_reader.wasm \
    "${DIST_DIR}/"
 
+# Smart-contract WASM (sc-deploy/*.wasm) is embedded into the app binary at
+# compile time via include_bytes!, so it does not need to be copied into dist/.
+
 # ── 4. Stamp CACHE_NAME ──────────────────────────────────────────────────────
 sed -i "s|.*var APP_VERSION =.*|var APP_VERSION = '${APP_VERSION}';|" "${DIST_DIR}/sw.js"
 echo "Stamped ${DIST_DIR}/sw.js"
@@ -72,7 +75,7 @@ node bundle.js "${DIST_DIR}" deploy "${PREFIX}"
 
 echo ""
 echo "Copying icons and manifest file to deploy folder"
-cp manifest.json favicon.ico icon-192.png "deploy/${PREFIX}/"
+cp manifest.json favicon.ico icon-192.png icon-512.png "deploy/${PREFIX}/"
 
 echo ""
 echo "✓ Build complete — APP_VERSION: ${APP_VERSION}"
