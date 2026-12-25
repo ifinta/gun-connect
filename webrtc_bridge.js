@@ -1,25 +1,33 @@
 /**
  * webrtc_bridge.js — Offline WebRTC DataChannel bridge for Rust/WASM.
  *
- * Designed for clipboard-based Offer/Answer signaling with zero internet or STUN servers
- * (iceServers: []). Includes a built-in heartbeat (__ping / __pong) for rapid dead-channel
- * detection and tags every Offer/Answer with a per-page senderId.
+ * Designed for clipboard-based and QR-based Offer/Answer signaling with zero internet
+ * or STUN servers (iceServers: []). Includes a built-in heartbeat (__ping / __pong),
+ * optional Mycelium IPv6 (400::/7) candidate prioritization, visibilitychange and
+ * millisecond phase timing diagnostics (gatherMs, connectMs, txMs).
  *
  * Signal format:
  *   ZSOZSO_RTC:{"type":"offer"|"answer","senderId":"...","sdp":"..."}
  *
+ * Options parameter (opts) accepted by createOffer/acceptOffer/*AndCopy:
+ *   boolean (`preferMyceliumV6`) or `{ preferMyceliumV6?: boolean }`
+ *
  * Exposes window.__webrtc_bridge with:
- *   createOffer()              — creates PC + reliable DataChannel("zsozso-p2p"), returns ZSOZSO_RTC string
- *   createOfferAndCopy()       — synchronously initiates ClipboardItem Promise write for iOS Safari
- *   acceptOffer(offerStr)      — accepts remote offer, creates answer, returns ZSOZSO_RTC string
- *   acceptOfferAndCopy(str)    — synchronously initiates ClipboardItem Promise write for iOS Safari
- *   acceptAnswer(ansStr)       — completes handshake on initiator side
- *   copyText(text)             — synchronously writes text via ClipboardItem / writeText
- *   sendMessage(text)          — sends user string over open DataChannel
- *   pollMessages()             — drains and returns array of received user message strings
- *   getStatus()                — returns { state: "disconnected"|"waiting"|"connected", role: "none"|"initiator"|"responder" }
- *   getSenderId()              — returns unique senderId generated for this page load
- *   closeChannel()             — cleanly closes active DataChannel and PeerConnection
+ *   createOffer(opts?)            — creates PC + reliable DataChannel("zsozso-p2p"), returns ZSOZSO_RTC string
+ *   createOfferAndCopy(opts?)     — synchronously initiates ClipboardItem Promise write for iOS Safari
+ *   acceptOffer(offerStr, opts?)  — accepts remote offer, creates answer, returns ZSOZSO_RTC string
+ *   acceptOfferAndCopy(str, opts?)— synchronously initiates ClipboardItem Promise write for iOS Safari
+ *   acceptAnswer(ansStr)          — completes handshake on initiator side
+ *   copyText(text)                — synchronously writes text via ClipboardItem / writeText
+ *   sendMessage(text)             — sends user string over open DataChannel
+ *   pollMessages()                — drains and returns array of received user message strings
+ *   getStatus()                   — returns { state: "disconnected"|"waiting"|"connected", role: "none"|"initiator"|"responder" }
+ *   getSenderId()                 — returns unique senderId generated for this page load
+ *   getMetrics()                  — returns phase timing + candidate diagnostics snapshot
+ *   markTxStart()                 — marks start of burst payload transmission (txMs)
+ *   markTxDone(label?)            — finalizes and logs txMs + bufferedAmount
+ *   waitForDrain(timeoutMs?)      — waits until dc.bufferedAmount === 0 (or timeout)
+ *   closeChannel()                — cleanly closes active DataChannel and PeerConnection
  */
 (function () {
     "use strict";
@@ -27,11 +35,112 @@
     var SIGNAL_PREFIX = "ZSOZSO_RTC:";
     var CHANNEL_LABEL = "zsozso-p2p";
     var ICE_TIMEOUT_MS = 1500;
+    var MYCELIUM_EARLY_FINISH_MS = 20;
     var HEARTBEAT_INTERVAL_MS = 3000;
     var HEARTBEAT_TIMEOUT_MS = 15000;
     var PING_FRAME = "__ping";
     var PONG_FRAME = "__pong";
     var RTC_CONFIG = { iceServers: [] };
+
+    function nowMs() {
+        if (typeof performance !== "undefined" && typeof performance.now === "function") {
+            return performance.now();
+        }
+        return Date.now();
+    }
+
+    function roundMs(val) {
+        return val == null ? null : Math.round(val);
+    }
+
+    function normalizePreferMycelium(opts) {
+        if (typeof opts === "boolean") return opts;
+        if (opts && typeof opts === "object") return Boolean(opts.preferMyceliumV6);
+        return false;
+    }
+
+    function isMyceliumIpv6(addr) {
+        if (!addr || addr.indexOf(":") === -1) return false;
+        var first = addr.split(":")[0];
+        if (!first) return false;
+        var val = parseInt(first, 16);
+        return !isNaN(val) && val >= 0x0400 && val <= 0x05ff;
+    }
+
+    function isLoopbackAddr(addr) {
+        if (!addr) return false;
+        var lower = addr.toLowerCase();
+        return lower === "::1" || lower === "0:0:0:0:0:0:0:1" || lower.indexOf("127.") === 0;
+    }
+
+    function parseCandidateInfo(cand) {
+        if (!cand || !cand.candidate) return null;
+        var parts = String(cand.candidate).trim().split(/\s+/);
+        // RFC 5245: foundation component transport priority address port "typ" type ...
+        var ip = cand.address || (parts.length > 4 ? parts[4] : "");
+        var port = cand.port != null ? cand.port : (parts.length > 5 ? parseInt(parts[5], 10) : null);
+        var protocol = cand.protocol || (parts.length > 2 ? parts[2].toLowerCase() : "");
+        var typeIdx = parts.indexOf("typ");
+        var type = cand.type || (typeIdx !== -1 && parts[typeIdx + 1] ? parts[typeIdx + 1] : "unknown");
+        var isIpv6 = ip.indexOf(":") !== -1;
+        var isMdns = /\.local$/i.test(ip);
+        var isMycelium = isMyceliumIpv6(ip);
+        var isLoopback = isLoopbackAddr(ip);
+        var kind = isMycelium
+            ? "mycelium-v6"
+            : isMdns
+                ? "mdns"
+                : isLoopback
+                    ? "loopback"
+                    : isIpv6
+                        ? "ipv6"
+                        : ip
+                            ? "ipv4"
+                            : "unknown";
+        return {
+            ip: ip,
+            port: isNaN(port) ? null : port,
+            protocol: protocol,
+            type: type,
+            kind: kind,
+            isMycelium: isMycelium,
+            isIpv6: isIpv6,
+            isMdns: isMdns,
+            isLoopback: isLoopback,
+        };
+    }
+
+    function selectBestCandidate(candidates, preferMyceliumV6) {
+        if (!candidates || candidates.length === 0) return null;
+        var i;
+        if (preferMyceliumV6) {
+            for (i = 0; i < candidates.length; i++) {
+                if (candidates[i].isMycelium) return candidates[i];
+            }
+        }
+        for (i = 0; i < candidates.length; i++) {
+            if (candidates[i].type === "host" && candidates[i].isIpv6 && !candidates[i].isLoopback) {
+                return candidates[i];
+            }
+        }
+        for (i = 0; i < candidates.length; i++) {
+            if (candidates[i].type === "host" && !candidates[i].isMdns && !candidates[i].isLoopback) {
+                return candidates[i];
+            }
+        }
+        for (i = 0; i < candidates.length; i++) {
+            if (candidates[i].type === "host" && candidates[i].isMdns) return candidates[i];
+        }
+        for (i = 0; i < candidates.length; i++) {
+            if (candidates[i].type === "host") return candidates[i];
+        }
+        return candidates[0];
+    }
+
+    function formatCandidate(c) {
+        if (!c) return "none";
+        return c.kind + " " + c.ip + (c.port != null ? ":" + c.port : "") + " (" + c.type + "/" + c.protocol + ")";
+    }
 
     function generateSenderId() {
         if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -60,7 +169,39 @@
     var currentRole = "none";          // "none" | "initiator" | "responder"
     var heartbeatTimer = null;
     var lastAliveMs = 0;
+    var channelOpenedAtMs = null;
+    var connectStartMs = null;
+    var txStartMs = null;
+    var gatheredCandidates = [];
     var inbox = [];
+
+    var phaseMetrics = {
+        role: "none",
+        preferMyceliumV6: false,
+        gatherMs: null,
+        connectMs: null,
+        txMs: null,
+        candidateCount: 0,
+        myceliumActive: false,
+        selectedCandidate: null,
+    };
+
+    function resetMetrics(role, preferMyceliumV6) {
+        gatheredCandidates = [];
+        connectStartMs = null;
+        channelOpenedAtMs = null;
+        txStartMs = null;
+        phaseMetrics = {
+            role: role || "none",
+            preferMyceliumV6: Boolean(preferMyceliumV6),
+            gatherMs: null,
+            connectMs: null,
+            txMs: null,
+            candidateCount: 0,
+            myceliumActive: false,
+            selectedCandidate: null,
+        };
+    }
 
     // ── Logging helpers (captured by log_bridge.js) ──
 
@@ -79,6 +220,22 @@
             currentRole = resolvedRole;
             logInfo("state=" + nextState + " role=" + resolvedRole + (detail ? " (" + detail + ")" : ""));
         }
+    }
+
+    // ── Visibility diagnostics (critical for iOS 1-3s background window analysis) ──
+
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+        document.addEventListener("visibilitychange", function () {
+            var sinceOpen = channelOpenedAtMs != null ? Math.round(nowMs() - channelOpenedAtMs) + "ms" : "n/a";
+            var buffered = currentDc ? currentDc.bufferedAmount : "n/a";
+            logInfo(
+                "visibility=" + document.visibilityState +
+                " state=" + currentState +
+                " role=" + currentRole +
+                " sinceOpen=" + sinceOpen +
+                " bufferedAmount=" + buffered
+            );
+        });
     }
 
     // ── Signal codec: ZSOZSO_RTC:{"type":...,"senderId":...,"sdp":...} ──
@@ -151,6 +308,7 @@
         var pc = currentPc;
         currentDc = null;
         currentPc = null;
+        channelOpenedAtMs = null;
 
         if (dc) {
             try { dc.onopen = dc.onclose = dc.onerror = dc.onmessage = null; } catch (_) {}
@@ -160,6 +318,7 @@
             try {
                 pc.oniceconnectionstatechange = null;
                 pc.onconnectionstatechange = null;
+                pc.onicecandidateerror = null;
                 pc.ondatachannel = null;
             } catch (_) {}
             try { pc.close(); } catch (_) {}
@@ -169,16 +328,47 @@
         }
     }
 
-    // ── ICE gathering helper (non-trickle with fallback timeout) ──
+    // ── ICE gathering helper (non-trickle with Mycelium IPv6 prioritization & diagnostics) ──
 
-    function waitForIceGathering(pc, timeoutMs) {
+    function waitForIceGathering(pc, timeoutMs, preferMyceliumV6) {
+        var startMs = nowMs();
+        var useMycelium = Boolean(preferMyceliumV6);
+        gatheredCandidates = [];
+
+        function finalize(reason) {
+            var gatherMs = roundMs(nowMs() - startMs);
+            var best = selectBestCandidate(gatheredCandidates, useMycelium);
+            var hasMycelium = gatheredCandidates.some(function (c) { return c.isMycelium; });
+            phaseMetrics.gatherMs = gatherMs;
+            phaseMetrics.candidateCount = gatheredCandidates.length;
+            phaseMetrics.myceliumActive = hasMycelium;
+            phaseMetrics.selectedCandidate = best ? formatCandidate(best) : null;
+
+            logInfo(
+                "ICE gathering done (" + reason + ") gatherMs=" + gatherMs +
+                " state=" + pc.iceGatheringState +
+                " preferMyceliumV6=" + useMycelium +
+                " candidates=" + gatheredCandidates.length +
+                " myceliumActive=" + hasMycelium +
+                " selected=[" + formatCandidate(best) + "]"
+            );
+            if (useMycelium && !hasMycelium) {
+                logError(
+                    "WARN: ip6 mycelium enabled but no 400::/7 host candidate found on this device " +
+                    "(falling back to " + formatCandidate(best) + ")"
+                );
+            }
+        }
+
         if (pc.iceGatheringState === "complete") {
-            logInfo("ICE gathering already complete");
+            finalize("already-complete");
             return Promise.resolve();
         }
+
         return new Promise(function (resolve) {
             var settled = false;
             var timer = null;
+            var earlyTimer = null;
 
             function finish(reason) {
                 if (settled) return;
@@ -187,9 +377,13 @@
                     clearTimeout(timer);
                     timer = null;
                 }
+                if (earlyTimer !== null) {
+                    clearTimeout(earlyTimer);
+                    earlyTimer = null;
+                }
                 pc.removeEventListener("icegatheringstatechange", onStateChange);
                 pc.removeEventListener("icecandidate", onCandidate);
-                logInfo("ICE gathering done (" + reason + "), state=" + pc.iceGatheringState);
+                finalize(reason);
                 resolve();
             }
 
@@ -202,6 +396,18 @@
             function onCandidate(evt) {
                 if (!evt.candidate) {
                     finish("null-candidate");
+                    return;
+                }
+                var info = parseCandidateInfo(evt.candidate);
+                if (info) {
+                    gatheredCandidates.push(info);
+                    logInfo("cand[" + gatheredCandidates.length + "]: " + formatCandidate(info));
+                    if (useMycelium && info.isMycelium && earlyTimer === null) {
+                        // Brief settle so pc.localDescription.sdp includes the 400::/7 candidate.
+                        earlyTimer = setTimeout(function () {
+                            finish("mycelium-v6-found");
+                        }, MYCELIUM_EARLY_FINISH_MS);
+                    }
                 }
             }
 
@@ -224,6 +430,15 @@
     function createPeerConnection() {
         ensureWebRtc();
         var pc = new RTCPeerConnection(RTC_CONFIG);
+
+        pc.onicecandidateerror = function (evt) {
+            if (pc !== currentPc) return;
+            logError(
+                "icecandidateerror code=" + (evt && evt.errorCode) +
+                " text=" + (evt && evt.errorText) +
+                " url=" + (evt && evt.url)
+            );
+        };
 
         pc.oniceconnectionstatechange = function () {
             if (pc !== currentPc) return;
@@ -255,6 +470,22 @@
         return pc;
     }
 
+    function onChannelReady(dc, label) {
+        channelOpenedAtMs = nowMs();
+        if (connectStartMs != null) {
+            phaseMetrics.connectMs = roundMs(channelOpenedAtMs - connectStartMs);
+        }
+        logInfo(
+            label +
+            " connectMs=" + phaseMetrics.connectMs +
+            " gatherMs=" + phaseMetrics.gatherMs +
+            " preferMyceliumV6=" + phaseMetrics.preferMyceliumV6 +
+            " selected=[" + (phaseMetrics.selectedCandidate || "none") + "]"
+        );
+        setState("connected", currentRole, label);
+        startHeartbeat(dc);
+    }
+
     function attachDataChannel(pc, dc) {
         if (pc !== currentPc) return;
         currentDc = dc;
@@ -262,8 +493,7 @@
 
         dc.onopen = function () {
             if (dc !== currentDc) return;
-            setState("connected", currentRole, "channel open");
-            startHeartbeat(dc);
+            onChannelReady(dc, "channel open");
         };
 
         dc.onclose = function () {
@@ -298,22 +528,23 @@
                 return;
             }
             inbox.push(text);
-            logInfo("rx: " + text);
+            logInfo("rx: " + text.length + "B");
         };
 
         if (dc.readyState === "open") {
-            setState("connected", currentRole, "channel already open");
-            startHeartbeat(dc);
+            onChannelReady(dc, "channel already open");
         }
     }
 
     // ── Public API ──
 
-    async function createOffer() {
+    async function createOffer(opts) {
+        var preferMyceliumV6 = normalizePreferMycelium(opts);
         try {
             teardown(null);
             inbox = [];
-            setState("waiting", "initiator", "creating offer");
+            resetMetrics("initiator", preferMyceliumV6);
+            setState("waiting", "initiator", "creating offer preferMyceliumV6=" + preferMyceliumV6);
 
             var pc = createPeerConnection();
             var dc = pc.createDataChannel(CHANNEL_LABEL, { ordered: true });
@@ -321,13 +552,16 @@
 
             var offer = await pc.createOffer();
             await pc.setLocalDescription(offer);
-            await waitForIceGathering(pc, ICE_TIMEOUT_MS);
+            await waitForIceGathering(pc, ICE_TIMEOUT_MS, preferMyceliumV6);
 
             if (pc !== currentPc || !pc.localDescription || !pc.localDescription.sdp) {
                 throw new Error("Missing localDescription SDP after ICE gathering");
             }
             var encoded = encodeSignal("offer", pc.localDescription.sdp);
-            logInfo("Offer created (" + encoded.length + " chars, senderId=" + SENDER_ID.slice(0, 8) + ")");
+            logInfo(
+                "Offer created (" + encoded.length + " chars, gatherMs=" + phaseMetrics.gatherMs +
+                ", preferMyceliumV6=" + preferMyceliumV6 + ", senderId=" + SENDER_ID.slice(0, 8) + ")"
+            );
             return encoded;
         } catch (e) {
             var msg = e && e.message ? e.message : String(e);
@@ -337,7 +571,8 @@
         }
     }
 
-    async function acceptOffer(offerStr) {
+    async function acceptOffer(offerStr, opts) {
+        var preferMyceliumV6 = normalizePreferMycelium(opts);
         try {
             var payload = decodeSignal(offerStr);
             if (payload.type !== "offer") {
@@ -349,7 +584,13 @@
 
             teardown(null);
             inbox = [];
-            setState("waiting", "responder", "accepting offer from " + payload.senderId.slice(0, 8));
+            resetMetrics("responder", preferMyceliumV6);
+            connectStartMs = nowMs();
+            setState(
+                "waiting",
+                "responder",
+                "accepting offer from " + payload.senderId.slice(0, 8) + " preferMyceliumV6=" + preferMyceliumV6
+            );
 
             var pc = createPeerConnection();
             pc.ondatachannel = function (evt) {
@@ -360,13 +601,16 @@
             await pc.setRemoteDescription({ type: "offer", sdp: payload.sdp });
             var answer = await pc.createAnswer();
             await pc.setLocalDescription(answer);
-            await waitForIceGathering(pc, ICE_TIMEOUT_MS);
+            await waitForIceGathering(pc, ICE_TIMEOUT_MS, preferMyceliumV6);
 
             if (pc !== currentPc || !pc.localDescription || !pc.localDescription.sdp) {
                 throw new Error("Missing localDescription SDP after ICE gathering");
             }
             var encoded = encodeSignal("answer", pc.localDescription.sdp);
-            logInfo("Answer created (" + encoded.length + " chars, senderId=" + SENDER_ID.slice(0, 8) + ")");
+            logInfo(
+                "Answer created (" + encoded.length + " chars, gatherMs=" + phaseMetrics.gatherMs +
+                ", preferMyceliumV6=" + preferMyceliumV6 + ", senderId=" + SENDER_ID.slice(0, 8) + ")"
+            );
             return encoded;
         } catch (e) {
             var msg = e && e.message ? e.message : String(e);
@@ -389,6 +633,7 @@
                 throw new Error("Cannot accept our own answer");
             }
 
+            connectStartMs = nowMs();
             setState("waiting", "initiator", "accepting answer from " + payload.senderId.slice(0, 8));
             await currentPc.setRemoteDescription({ type: "answer", sdp: payload.sdp });
             logInfo("Remote answer accepted");
@@ -409,7 +654,7 @@
         }
         var payload = String(text == null ? "" : text);
         currentDc.send(payload);
-        logInfo("tx: " + payload);
+        logInfo("tx: " + payload.length + "B bufferedAmount=" + currentDc.bufferedAmount);
         return true;
     }
 
@@ -427,6 +672,62 @@
 
     function getSenderId() {
         return SENDER_ID;
+    }
+
+    function getMetrics() {
+        return {
+            role: phaseMetrics.role,
+            preferMyceliumV6: phaseMetrics.preferMyceliumV6,
+            gatherMs: phaseMetrics.gatherMs,
+            connectMs: phaseMetrics.connectMs,
+            txMs: phaseMetrics.txMs,
+            candidateCount: phaseMetrics.candidateCount,
+            myceliumActive: phaseMetrics.myceliumActive,
+            selectedCandidate: phaseMetrics.selectedCandidate,
+            bufferedAmount: currentDc ? currentDc.bufferedAmount : 0,
+        };
+    }
+
+    function markTxStart() {
+        txStartMs = nowMs();
+        phaseMetrics.txMs = null;
+    }
+
+    function markTxDone(label) {
+        if (txStartMs != null) {
+            phaseMetrics.txMs = roundMs(nowMs() - txStartMs);
+            txStartMs = null;
+        }
+        logInfo(
+            "burst done" + (label ? " (" + label + ")" : "") +
+            " txMs=" + phaseMetrics.txMs +
+            " connectMs=" + phaseMetrics.connectMs +
+            " gatherMs=" + phaseMetrics.gatherMs +
+            " bufferedAmount=" + (currentDc ? currentDc.bufferedAmount : 0)
+        );
+    }
+
+    function waitForDrain(timeoutMs) {
+        var maxWait = typeof timeoutMs === "number" ? timeoutMs : 300;
+        if (!currentDc || currentDc.readyState !== "open" || currentDc.bufferedAmount === 0) {
+            return Promise.resolve(true);
+        }
+        var dc = currentDc;
+        return new Promise(function (resolve) {
+            var start = nowMs();
+            var timer = setInterval(function () {
+                if (dc !== currentDc || dc.readyState !== "open" || dc.bufferedAmount === 0) {
+                    clearInterval(timer);
+                    resolve(true);
+                    return;
+                }
+                if (nowMs() - start >= maxWait) {
+                    clearInterval(timer);
+                    logInfo("waitForDrain timeout (" + maxWait + "ms) remaining bufferedAmount=" + dc.bufferedAmount);
+                    resolve(false);
+                }
+            }, 15);
+        });
     }
 
     function closeChannel() {
@@ -475,13 +776,13 @@
         });
     }
 
-    function createOfferAndCopy() {
-        var offerPromise = createOffer();
+    function createOfferAndCopy(opts) {
+        var offerPromise = createOffer(opts);
         return runAndCopy(offerPromise, "Offer");
     }
 
-    function acceptOfferAndCopy(offerStr) {
-        var answerPromise = acceptOffer(offerStr);
+    function acceptOfferAndCopy(offerStr, opts) {
+        var answerPromise = acceptOffer(offerStr, opts);
         return runAndCopy(answerPromise, "Answer");
     }
 
@@ -511,6 +812,10 @@
         pollMessages: pollMessages,
         getStatus: getStatus,
         getSenderId: getSenderId,
+        getMetrics: getMetrics,
+        markTxStart: markTxStart,
+        markTxDone: markTxDone,
+        waitForDrain: waitForDrain,
         closeChannel: closeChannel,
     };
 
