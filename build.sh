@@ -56,7 +56,7 @@ rm -rf "${DX_OUT}"
 cp sw.js manifest.json favicon.ico icon-192.png icon-512.png \
    gun.js gun_bridge.js sea.js sea_bridge.js log_bridge.js \
    passkey_bridge.js webrtc_bridge.js \
-   qr_scanner_bridge.js wascan.js wascan_bg.wasm \
+   qr_scanner_bridge.js zxing_reader.js zxing_reader.wasm \
    "${DIST_DIR}/"
 
 # ── 4. Stamp CACHE_NAME ──────────────────────────────────────────────────────

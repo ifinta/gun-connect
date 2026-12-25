@@ -4286,7 +4286,7 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 [[package]]
 name = "zsozso-common"
 version = "0.1.0"
-source = "git+ssh://git@github.com/ifinta/zsozso-common.git#45353ebdcbf57a3e77a7779824194821d0faebba"
+source = "git+ssh://git@github.com/ifinta/zsozso-common.git#df17cebb69a58a22d05f03f13042103fb378c51e"
 dependencies = [
  "dioxus",
  "gloo-timers",
@@ -4302,7 +4302,7 @@ dependencies = [
 [[package]]
 name = "zsozso-db"
 version = "0.1.0"
-source = "git+ssh://git@github.com/ifinta/db.git#dd6ed6890dde2cefd271234e89ad0a1bb2ed4656"
+source = "git+ssh://git@github.com/ifinta/db.git#0433e4e2f4c843c925d59df520562b8daa41cdef"
 dependencies = [
  "js-sys",
  "serde",
