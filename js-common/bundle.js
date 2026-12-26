@@ -142,8 +142,7 @@ if ('serviceWorker' in navigator) {
 
     // 3. A HTML-ben lévő Refresh gomb eseménykezelője
     document.getElementById('sw-refresh-btn').addEventListener('click', function() {
-        console.log('[App] setting hints flag and triggering SW takeover...');
-        localStorage.setItem(PREFIX + '_show_hints', '1');
+        console.log('[App] triggering SW takeover...');
 
         // Megkérjük a várakozó új SW-t, hogy lépjen életbe (SKIP_WAITING)
         var worker = this.waitingWorker;
@@ -199,33 +198,29 @@ if ('serviceWorker' in navigator) {
     // Ciklus indítása
     tick();
 
-    // 6. ÚJRATÖLTÉS UTÁN: A meglévő Hints Modal és verziók ellenőrzése
-    if (localStorage.getItem(PREFIX + '_show_hints') === '1') {
-        localStorage.removeItem(PREFIX + '_show_hints');
+    // 6. HINTS MODAL: Minden nem látott (data-version > lastSeen) hír megjelenítése
+    var lastSeen = localStorage.getItem(PREFIX + '_hints_seen') || '1970-01-01T00:00';
+    var hints = document.querySelectorAll('#hints-content .hint');
+    var hasNew = false;
+    var newest = lastSeen;
 
-        var lastSeen = localStorage.getItem(PREFIX + '_hints_seen') || '1970-01-01T00:00';
-        var hints = document.querySelectorAll('#hints-content .hint');
-        var hasNew = false;
-        var newest = lastSeen;
-
-        hints.forEach(function(el) {
-            var v = el.getAttribute('data-version') || '';
-            if (v > lastSeen) {
-                hasNew = true;
-                if (v > newest) newest = v;
-            } else {
-                el.style.display = 'none';
-            }
-        });
-
-        // Csak akkor nyitjuk meg a beágyazott modalt, ha van valóban új hír
-        if (hasNew) {
-            document.getElementById('hints-modal').style.display = 'block';
-            document.getElementById('hints-refresh-btn').addEventListener('click', function() {
-                localStorage.setItem(PREFIX + '_hints_seen', newest);
-                document.getElementById('hints-modal').style.display = 'none';
-            });
+    hints.forEach(function(el) {
+        var v = el.getAttribute('data-version') || '';
+        if (v > lastSeen) {
+            hasNew = true;
+            if (v > newest) newest = v;
+        } else {
+            el.style.display = 'none';
         }
+    });
+
+    // Csak akkor nyitjuk meg a beágyazott modalt, ha van valóban új hír
+    if (hasNew) {
+        document.getElementById('hints-modal').style.display = 'block';
+        document.getElementById('hints-refresh-btn').addEventListener('click', function() {
+            localStorage.setItem(PREFIX + '_hints_seen', newest);
+            document.getElementById('hints-modal').style.display = 'none';
+        });
     }
 } else {
     document.body.innerHTML = '<p>Service Workers are not supported in this browser. A PWA App needs it!</p>';
