@@ -4,8 +4,8 @@
 # Pipeline:
 #   1. Run `dx build --release --platform web --features web`
 #   2. Stage output into dist/ (preserves manually-added files like gun.js)
-#   3. Stamp a fresh APP_VERSION into dist/<app>/sw.js and dist/<app>/index.html
-#   4. Run bundle.js to create the deployment in deploy/<prefix>/
+#   3. Stamp a fresh APP_VERSION into dist/<app>/index.html
+#   4. Run bundle.js to generate index.html (bootloader), app.html, and sw.js in deploy/<prefix>/
 #
 # Usage:
 #   ./build.sh          — build + bundle for live server
@@ -54,7 +54,7 @@ rm -rf "${DX_OUT}"
 
 # Copy app static assets and shared JS/WASM subtree runtime files flat into dist
 # (exclude build-only js-common/bundle.js from dist/)
-cp sw.js manifest.json favicon.ico icon-192.png icon-512.png "${DIST_DIR}/"
+cp manifest.json favicon.ico icon-192.png icon-512.png "${DIST_DIR}/"
 cp js-gundb/gun.js js-gundb/gun_bridge.js js-gundb/sea.js js-gundb/sea_bridge.js \
    js-store/passkey_bridge.js \
    js-common/log_bridge.js js-common/webrtc_bridge.js \
@@ -64,16 +64,13 @@ cp js-gundb/gun.js js-gundb/gun_bridge.js js-gundb/sea.js js-gundb/sea_bridge.js
 # Smart-contract WASM (sc-deploy/*.wasm) is embedded into the app binary at
 # compile time via include_bytes!, so it does not need to be copied into dist/.
 
-# ── 4. Stamp CACHE_NAME ──────────────────────────────────────────────────────
-sed -i "s|.*var APP_VERSION =.*|var APP_VERSION = '${APP_VERSION}';|" "${DIST_DIR}/sw.js"
-echo "Stamped ${DIST_DIR}/sw.js"
-
+# ── 4. Stamp APP_VERSION ──────────────────────────────────────────────────────
 sed -i "s|window.__APP_VERSION = '[^']*'|window.__APP_VERSION = '${APP_VERSION}'|" "${DIST_DIR}/index.html"
 echo "Stamped ${DIST_DIR}/index.html"
 
 # ── 5. Bundle for deployment ─────────────────────────────────────────────────
-echo "Running: node js-common/bundle.js ${DIST_DIR} deploy ${PREFIX}"
-node js-common/bundle.js "${DIST_DIR}" deploy "${PREFIX}"
+echo "Running: node js-common/bundle.js ${DIST_DIR} deploy ${PREFIX} ${APP_VERSION}"
+node js-common/bundle.js "${DIST_DIR}" deploy "${PREFIX}" "${APP_VERSION}"
 
 echo ""
 echo "Copying icons and manifest file to deploy folder"

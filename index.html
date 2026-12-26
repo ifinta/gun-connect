@@ -49,7 +49,7 @@
  cursor:pointer;">Refresh</button>
     </div>
 
-    <!-- Hints modal shown before refresh -->
+    <!-- Hints modal shown after refresh -->
     <div id="hints-modal" style="display:none; position:fixed; inset:0; z-index:99000;
  background:rgba(0,0,0,0.5); font-family:sans-serif;">
         <div style="position:absolute; top:50%; left:50%; transform:translate(-50%,-50%);
@@ -96,16 +96,17 @@
                     <li>Some correction was made in the sPWA Interface. New 404 error handling. bundle.js generate the script into index.html also. sw.js corrected, not yet tested fully.</li>
                     </ul>
                 </div>
-                <div class="hint" data-version="2026-12-05T10:50Z">
-                    <b style="color:#888; font-size:0.85em;">2026-12-05 10:50 UTC</b><br>
-                    Service worker, build process lesson learned...
-                    <ul style="margin:6px 0; padding-left:20px; font-size:0.95em;">
-                    <li>Some correction was made in the sPWA Interface. New 404 error handling. bundle.js generate the script into index.html also. sw.js corrected, not yet tested fully.</li>
-                    </ul>
+                <div class="hint" data-version="2026-12-26T06:15Z">
+                    <b style="color:#888; font-size:0.85em;">2026-12-26 06:15 UTC</b><br>
+                    Offline WebRTC P2P sync now uses compact Z1: binary QR codes, Mycelium persistent DTLS certs, and compressed batch streaming.
+                </div>
+                <div class="hint" data-version="2026-12-26T06:20Z">
+                    <b style="color:#888; font-size:0.85em;">2026-12-26 06:20 UTC</b><br>
+                    Shared JS/WASM assets are now unified via git subtrees with a fast 3-file bootloader and auto-generated Service Worker.
                 </div>
                 <br/>
                 Have a nice day!<br/>
-                ifinta from Europe, 2026-12-05
+                ifinta from Europe, 2026-12-26
             </div>
             <div style="text-align:right; margin-top:18px;">
                 <button id="hints-refresh-btn" style="padding:10px 28px; font-size:1rem;
