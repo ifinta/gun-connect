@@ -4327,7 +4327,7 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 [[package]]
 name = "zsozso-common"
 version = "0.1.0"
-source = "git+ssh://git@github.com/ifinta/zsozso-common.git#1c2d0027472f60304289ccaa0087a57b6cde89de"
+source = "git+ssh://git@github.com/ifinta/zsozso-common.git#84492b9be39310a8376d90de661a9065a0493dea"
 dependencies = [
  "base64 0.22.1",
  "dioxus",

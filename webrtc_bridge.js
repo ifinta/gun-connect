@@ -38,7 +38,15 @@
 
     var SIGNAL_PREFIX = "ZSOZSO_RTC:";
     var COMPRESSED_SIGNAL_PREFIX = "ZSOZSO_RTCZ:";
+    var COMPACT_SIGNAL_PREFIX = "Z1:";
     var MAX_DECOMPRESSED_SIGNAL_BYTES = 64 * 1024;
+    var MAX_Z1_BYTES = 16 * 1024;
+    var Z1_VERSION = 1;
+    var Z1_DEFAULT_MID = "0";
+    var Z1_DEFAULT_SESSION_ID = "0";
+    var Z1_DEFAULT_M_PORT = 9;
+    var Z1_DEFAULT_SCTP_PORT = 5000;
+    var Z1_DEFAULT_MAX_MSG_SIZE = 262144;
     var CHANNEL_LABEL = "zsozso-p2p";
     var ICE_SOFT_TIMEOUT_MS = 120;
     var ICE_HARD_TIMEOUT_MS = 400;
@@ -71,10 +79,17 @@
         return val == null ? null : Math.round(val);
     }
 
-    function normalizePreferMycelium(opts) {
-        if (typeof opts === "boolean") return opts;
-        if (opts && typeof opts === "object") return Boolean(opts.preferMyceliumV6);
-        return false;
+    function normalizeSignalOpts(opts) {
+        if (typeof opts === "boolean") {
+            return { preferMyceliumV6: opts, compactZ1: false };
+        }
+        if (opts && typeof opts === "object") {
+            return {
+                preferMyceliumV6: Boolean(opts.preferMyceliumV6),
+                compactZ1: Boolean(opts.compactZ1),
+            };
+        }
+        return { preferMyceliumV6: false, compactZ1: false };
     }
 
     function isMyceliumIpv6(addr) {
@@ -356,7 +371,678 @@
         });
     }
 
-    // ── Signal codec: ZSOZSO_RTCZ: (deflate-raw + base64url) / ZSOZSO_RTC: fallback ──
+    // ── Signal codec: Z1: (stateless compact binary for QR) / ZSOZSO_RTCZ: / ZSOZSO_RTC: ──
+
+    var UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+    var ICE_UFRAG_RE = /^[A-Za-z0-9+/]{4,255}$/;
+    var ICE_PWD_RE = /^[A-Za-z0-9+/]{22,255}$/;
+    var DIGITS_RE = /^\d+$/;
+    var B64URL_RE = /^[A-Za-z0-9_-]+$/;
+    var FINGERPRINT_RE = /^sha-256 ([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){31})$/i;
+    var M_LINE_RE = /^m=application (\d+) UDP\/DTLS\/SCTP webrtc-datachannel$/;
+    var Z1_SETUP_NAMES = ["actpass", "active", "passive"];
+    var Z1_TYP_NAMES = ["host", "srflx", "prflx", "relay"];
+    var Z1_TCPTYPE_NAMES = ["active", "passive", "so"];
+
+    function signalFormatTag(encoded) {
+        if (typeof encoded === "string") {
+            if (encoded.indexOf(COMPACT_SIGNAL_PREFIX) === 0) return "Z1";
+            if (encoded.indexOf(COMPRESSED_SIGNAL_PREFIX) === 0) return "RTCZ";
+        }
+        return "RTC";
+    }
+
+    function z1Error(reason, byteLen) {
+        var suffix = typeof byteLen === "number" ? " (len=" + byteLen + ")" : "";
+        return new Error("Z1 decode failed: " + reason + suffix);
+    }
+
+    function utf8Encode(str) {
+        if (typeof TextEncoder === "function") {
+            return new TextEncoder().encode(str);
+        }
+        var out = [];
+        for (var i = 0; i < str.length; i++) {
+            var code = str.charCodeAt(i);
+            if (code > 127) return null;
+            out.push(code);
+        }
+        return new Uint8Array(out);
+    }
+
+    function utf8Decode(bytes) {
+        if (typeof TextDecoder === "function") {
+            return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+        }
+        var s = "";
+        for (var i = 0; i < bytes.length; i++) {
+            if (bytes[i] > 127) throw z1Error("bad_utf8", bytes.length);
+            s += String.fromCharCode(bytes[i]);
+        }
+        return s;
+    }
+
+    function isAsciiBytes(str) {
+        for (var i = 0; i < str.length; i++) {
+            var c = str.charCodeAt(i);
+            if (c < 0x21 || c > 0x7e) return false;
+        }
+        return true;
+    }
+
+    function parseUuidBytes(uuid) {
+        if (typeof uuid !== "string" || !UUID_RE.test(uuid)) return null;
+        var hex = uuid.replace(/-/g, "");
+        var out = new Uint8Array(16);
+        for (var i = 0; i < 16; i++) {
+            out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+        }
+        return out;
+    }
+
+    function formatUuidBytes(bytes, offset) {
+        var hex = "";
+        for (var i = 0; i < 16; i++) {
+            hex += bytes[offset + i].toString(16).padStart(2, "0");
+        }
+        return (
+            hex.slice(0, 8) + "-" +
+            hex.slice(8, 12) + "-" +
+            hex.slice(12, 16) + "-" +
+            hex.slice(16, 20) + "-" +
+            hex.slice(20, 32)
+        );
+    }
+
+    function parseIpv4Bytes(ip) {
+        if (typeof ip !== "string") return null;
+        var parts = ip.split(".");
+        if (parts.length !== 4) return null;
+        var out = new Uint8Array(4);
+        for (var i = 0; i < 4; i++) {
+            var p = parts[i];
+            if (!DIGITS_RE.test(p) || (p.length > 1 && p[0] === "0")) return null;
+            var n = parseInt(p, 10);
+            if (n < 0 || n > 255) return null;
+            out[i] = n;
+        }
+        return out;
+    }
+
+    function parseIpv6Bytes(ip) {
+        if (typeof ip !== "string" || ip.indexOf(":") === -1 || ip.indexOf("%") !== -1) return null;
+        if (ip.indexOf(".") !== -1) return null;
+        var halves = ip.split("::");
+        if (halves.length > 2) return null;
+        var left = halves[0] ? halves[0].split(":") : [];
+        var right = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+        var missing;
+        if (halves.length === 2) {
+            missing = 8 - (left.length + right.length);
+            if (missing < 1) return null;
+        } else {
+            if (left.length !== 8) return null;
+            missing = 0;
+        }
+        var groups = [];
+        var i;
+        for (i = 0; i < left.length; i++) {
+            if (!/^[0-9a-fA-F]{1,4}$/.test(left[i])) return null;
+            groups.push(parseInt(left[i], 16));
+        }
+        for (i = 0; i < missing; i++) groups.push(0);
+        for (i = 0; i < right.length; i++) {
+            if (!/^[0-9a-fA-F]{1,4}$/.test(right[i])) return null;
+            groups.push(parseInt(right[i], 16));
+        }
+        if (groups.length !== 8) return null;
+        var out = new Uint8Array(16);
+        for (i = 0; i < 8; i++) {
+            out[i * 2] = (groups[i] >> 8) & 0xff;
+            out[i * 2 + 1] = groups[i] & 0xff;
+        }
+        return out;
+    }
+
+    function formatIpv6Bytes(bytes, offset) {
+        var groups = new Array(8);
+        var i;
+        for (i = 0; i < 8; i++) {
+            groups[i] = (bytes[offset + i * 2] << 8) | bytes[offset + i * 2 + 1];
+        }
+        // RFC 5952 longest run of >= 2 zero groups (first wins on tie).
+        var bestStart = -1;
+        var bestLen = 0;
+        var curStart = -1;
+        var curLen = 0;
+        for (i = 0; i < 8; i++) {
+            if (groups[i] === 0) {
+                if (curStart === -1) {
+                    curStart = i;
+                    curLen = 1;
+                } else {
+                    curLen += 1;
+                }
+                if (curLen > bestLen) {
+                    bestStart = curStart;
+                    bestLen = curLen;
+                }
+            } else {
+                curStart = -1;
+                curLen = 0;
+            }
+        }
+        if (bestLen < 2) {
+            return groups.map(function (g) { return g.toString(16); }).join(":");
+        }
+        var head = groups.slice(0, bestStart).map(function (g) { return g.toString(16); }).join(":");
+        var tail = groups.slice(bestStart + bestLen).map(function (g) { return g.toString(16); }).join(":");
+        return head + "::" + tail;
+    }
+
+    function encodeZ1Addr(addr) {
+        if (typeof addr !== "string" || !addr || /\s/.test(addr)) return null;
+        var v4 = parseIpv4Bytes(addr);
+        if (v4) return { kind: 0, bytes: v4 };
+        if (addr.indexOf(":") !== -1) {
+            var v6 = parseIpv6Bytes(addr);
+            return v6 ? { kind: 1, bytes: v6 } : null;
+        }
+        if (/\.local$/i.test(addr) && addr.length === 42) {
+            var uuid = parseUuidBytes(addr.slice(0, 36));
+            if (uuid) return { kind: 2, bytes: uuid };
+        }
+        var host = utf8Encode(addr);
+        if (!host || host.length === 0 || host.length > 255) return null;
+        return { kind: 3, bytes: host };
+    }
+
+    function parseUintRange(str, min, max) {
+        if (typeof str !== "string" || !DIGITS_RE.test(str)) return null;
+        var n = Number(str);
+        if (!isFinite(n) || Math.floor(n) !== n || n < min || n > max) return null;
+        return n;
+    }
+
+    function pushU16(out, v) {
+        out.push((v >>> 8) & 0xff, v & 0xff);
+    }
+
+    function pushU32(out, v) {
+        out.push((v >>> 24) & 0xff, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff);
+    }
+
+    function pushBytes(out, bytes) {
+        for (var i = 0; i < bytes.length; i++) out.push(bytes[i]);
+    }
+
+    function pushAsciiStr(out, str) {
+        for (var i = 0; i < str.length; i++) out.push(str.charCodeAt(i));
+    }
+
+    function encodeZ1(type, senderId, sdp) {
+        if (type !== "offer" && type !== "answer") return null;
+        var senderBytes = parseUuidBytes(senderId);
+        if (!senderBytes) return null;
+        if (typeof sdp !== "string" || !sdp) return null;
+
+        var lines = sdp.split(/\r?\n/);
+        var mCount = 0;
+        var mPort = Z1_DEFAULT_M_PORT;
+        var sessionId = Z1_DEFAULT_SESSION_ID;
+        var hasOrigin = false;
+        var groupMid = null;
+        var mid = null;
+        var emitIceTrickle = false;
+        var ufrag = null;
+        var pwd = null;
+        var fpBytes = null;
+        var setupCode = null;
+        var sctpPort = null;
+        var maxMsgSize = null;
+        var candidates = [];
+
+        for (var li = 0; li < lines.length; li++) {
+            var line = lines[li];
+            if (!line) continue;
+            if (line.indexOf("o=") === 0) {
+                var oParts = line.slice(2).trim().split(/\s+/);
+                if (oParts.length >= 2 && DIGITS_RE.test(oParts[1]) && oParts[1].length <= 255) {
+                    if (hasOrigin && oParts[1] !== sessionId) return null;
+                    sessionId = oParts[1];
+                    hasOrigin = true;
+                }
+            } else if (line.indexOf("a=group:BUNDLE ") === 0) {
+                var gm = line.slice("a=group:BUNDLE ".length).trim();
+                if (!gm || /\s/.test(gm) || !isAsciiBytes(gm) || gm.length > 255) return null;
+                if (groupMid !== null && groupMid !== gm) return null;
+                groupMid = gm;
+            } else if (line.indexOf("m=") === 0) {
+                mCount += 1;
+                if (mCount > 1) return null;
+                var mMatch = M_LINE_RE.exec(line);
+                if (!mMatch) return null;
+                var parsedMPort = parseUintRange(mMatch[1], 0, 65535);
+                if (parsedMPort === null) return null;
+                mPort = parsedMPort;
+            } else if (line.indexOf("a=sctpmap:") === 0) {
+                return null;
+            } else if (line.indexOf("a=ice-ufrag:") === 0) {
+                var uf = line.slice("a=ice-ufrag:".length);
+                if (!ICE_UFRAG_RE.test(uf)) return null;
+                if (ufrag !== null && ufrag !== uf) return null;
+                ufrag = uf;
+            } else if (line.indexOf("a=ice-pwd:") === 0) {
+                var pw = line.slice("a=ice-pwd:".length);
+                if (!ICE_PWD_RE.test(pw)) return null;
+                if (pwd !== null && pwd !== pw) return null;
+                pwd = pw;
+            } else if (line.indexOf("a=ice-options:") === 0) {
+                var optsList = line.slice("a=ice-options:".length).trim().split(/\s+/);
+                if (optsList.indexOf("trickle") !== -1) {
+                    emitIceTrickle = true;
+                }
+            } else if (line.indexOf("a=fingerprint:") === 0) {
+                var fpMatch = FINGERPRINT_RE.exec(line.slice("a=fingerprint:".length));
+                if (!fpMatch) return null;
+                var fpHex = fpMatch[1].replace(/:/g, "");
+                var fpArr = new Uint8Array(32);
+                for (var fi = 0; fi < 32; fi++) {
+                    fpArr[fi] = parseInt(fpHex.slice(fi * 2, fi * 2 + 2), 16);
+                }
+                if (fpBytes !== null) {
+                    for (var fc = 0; fc < 32; fc++) {
+                        if (fpBytes[fc] !== fpArr[fc]) return null;
+                    }
+                }
+                fpBytes = fpArr;
+            } else if (line.indexOf("a=setup:") === 0) {
+                var sVal = line.slice("a=setup:".length).trim();
+                var sIdx = Z1_SETUP_NAMES.indexOf(sVal);
+                if (sIdx === -1) return null;
+                if (setupCode !== null && setupCode !== sIdx) return null;
+                setupCode = sIdx;
+            } else if (line.indexOf("a=mid:") === 0) {
+                var mVal = line.slice("a=mid:".length).trim();
+                if (!mVal || !isAsciiBytes(mVal) || mVal.length > 255) return null;
+                if (mid !== null && mid !== mVal) return null;
+                mid = mVal;
+            } else if (line.indexOf("a=sctp-port:") === 0) {
+                var sp = parseUintRange(line.slice("a=sctp-port:".length).trim(), 0, 65535);
+                if (sp === null) return null;
+                if (sctpPort !== null && sctpPort !== sp) return null;
+                sctpPort = sp;
+            } else if (line.indexOf("a=max-message-size:") === 0) {
+                var mm = parseUintRange(line.slice("a=max-message-size:".length).trim(), 0, 0xffffffff);
+                if (mm === null) return null;
+                if (maxMsgSize !== null && maxMsgSize !== mm) return null;
+                maxMsgSize = mm;
+            } else if (line.indexOf("a=candidate:") === 0) {
+                var cp = line.slice("a=candidate:".length).trim().split(/\s+/);
+                if (cp.length < 8 || cp[1] !== "1" || cp[6] !== "typ") return null;
+                var foundation = cp[0];
+                if (!foundation || !isAsciiBytes(foundation) || foundation.length > 127) return null;
+                var proto = cp[2].toLowerCase();
+                var isTcp = proto === "tcp" ? 1 : proto === "udp" ? 0 : -1;
+                if (isTcp === -1) return null;
+                var priority = parseUintRange(cp[3], 0, 0xffffffff);
+                if (priority === null) return null;
+                var addrEnc = encodeZ1Addr(cp[4]);
+                if (!addrEnc) return null;
+                var port = parseUintRange(cp[5], 0, 65535);
+                if (port === null) return null;
+                var typIdx = Z1_TYP_NAMES.indexOf(cp[7]);
+                if (typIdx === -1) return null;
+
+                var tcpTypeCode = 0;
+                var hasTcpType = false;
+                var raddrEnc = null;
+                var rport = null;
+                for (var ci = 8; ci < cp.length; ci += 2) {
+                    if (ci + 1 >= cp.length) return null;
+                    var key = cp[ci];
+                    var val = cp[ci + 1];
+                    if (key === "tcptype") {
+                        var tIdx = Z1_TCPTYPE_NAMES.indexOf(val);
+                        if (tIdx === -1) return null;
+                        tcpTypeCode = tIdx;
+                        hasTcpType = true;
+                    } else if (key === "raddr") {
+                        raddrEnc = encodeZ1Addr(val);
+                        if (!raddrEnc) return null;
+                    } else if (key === "rport") {
+                        rport = parseUintRange(val, 0, 65535);
+                        if (rport === null) return null;
+                    } else if (key === "generation") {
+                        if (val !== "0") return null;
+                    } else if (key === "network-id" || key === "network-cost" || key === "ufrag") {
+                        // Safe to drop on compact QR signaling.
+                    } else {
+                        return null;
+                    }
+                }
+                if (isTcp === 1 && !hasTcpType) return null;
+                if (isTcp === 0 && hasTcpType) return null;
+                if ((raddrEnc !== null) !== (rport !== null)) return null;
+
+                candidates.push({
+                    foundation: foundation,
+                    isTcp: isTcp,
+                    priority: priority,
+                    addrEnc: addrEnc,
+                    port: port,
+                    typIdx: typIdx,
+                    tcpTypeCode: tcpTypeCode,
+                    raddrEnc: raddrEnc,
+                    rport: rport,
+                });
+            }
+        }
+
+        if (mCount !== 1 || !ufrag || !pwd || !fpBytes || setupCode === null) return null;
+        if (candidates.length > 255) return null;
+
+        // Strict RFC 5245 / DTLS role validation.
+        var isAnswer = type === "answer" ? 1 : 0;
+        if (isAnswer === 0 && setupCode !== 0) return null;
+        if (isAnswer === 1 && setupCode !== 1 && setupCode !== 2) return null;
+
+        var resolvedMid = mid !== null ? mid : (groupMid !== null ? groupMid : Z1_DEFAULT_MID);
+        if (groupMid !== null && groupMid !== resolvedMid) return null;
+        var resolvedSctpPort = sctpPort !== null ? sctpPort : Z1_DEFAULT_SCTP_PORT;
+        var resolvedMaxMsg = maxMsgSize !== null ? maxMsgSize : Z1_DEFAULT_MAX_MSG_SIZE;
+
+        var customMid = resolvedMid !== Z1_DEFAULT_MID;
+        var customSessId = sessionId !== Z1_DEFAULT_SESSION_ID;
+        var customMPort = mPort !== Z1_DEFAULT_M_PORT;
+        var hasExt = customMid || customSessId || !emitIceTrickle || customMPort;
+        var hasSctpPort = resolvedSctpPort !== Z1_DEFAULT_SCTP_PORT;
+        var hasMaxMsg = resolvedMaxMsg !== Z1_DEFAULT_MAX_MSG_SIZE;
+
+        var header = Z1_VERSION
+            | (isAnswer ? 0x04 : 0)
+            | ((setupCode & 0x03) << 3)
+            | (hasExt ? 0x20 : 0)
+            | (hasSctpPort ? 0x40 : 0)
+            | (hasMaxMsg ? 0x80 : 0);
+
+        var out = [];
+        out.push(header);
+        pushBytes(out, senderBytes);
+        pushBytes(out, fpBytes);
+        if (hasSctpPort) pushU16(out, resolvedSctpPort);
+        if (hasMaxMsg) pushU32(out, resolvedMaxMsg);
+        if (hasExt) {
+            var extFlags = (customMid ? 0x01 : 0)
+                | (customSessId ? 0x02 : 0)
+                | (emitIceTrickle ? 0x04 : 0)
+                | (customMPort ? 0x08 : 0);
+            out.push(extFlags);
+            if (customMid) {
+                out.push(resolvedMid.length);
+                pushAsciiStr(out, resolvedMid);
+            }
+            if (customSessId) {
+                out.push(sessionId.length);
+                pushAsciiStr(out, sessionId);
+            }
+            if (customMPort) {
+                pushU16(out, mPort);
+            }
+        }
+        out.push(ufrag.length);
+        pushAsciiStr(out, ufrag);
+        out.push(pwd.length);
+        pushAsciiStr(out, pwd);
+        out.push(candidates.length);
+
+        for (var k = 0; k < candidates.length; k++) {
+            var c = candidates[k];
+            var hasRel = c.raddrEnc !== null ? 1 : 0;
+            var cFlags = (c.addrEnc.kind & 0x03)
+                | (c.isTcp ? 0x04 : 0)
+                | ((c.typIdx & 0x03) << 3)
+                | ((c.isTcp ? (c.tcpTypeCode & 0x03) : 0) << 5)
+                | (hasRel ? 0x80 : 0);
+            out.push(cFlags);
+
+            var fNum = DIGITS_RE.test(c.foundation) && (c.foundation === "0" || c.foundation[0] !== "0")
+                ? parseUintRange(c.foundation, 0, 0xffffffff)
+                : null;
+            if (fNum !== null) {
+                out.push(0x80);
+                pushU32(out, fNum);
+            } else {
+                out.push(c.foundation.length & 0x7f);
+                pushAsciiStr(out, c.foundation);
+            }
+            pushU32(out, c.priority);
+            if (c.addrEnc.kind === 3) out.push(c.addrEnc.bytes.length);
+            pushBytes(out, c.addrEnc.bytes);
+            pushU16(out, c.port);
+            if (hasRel) {
+                out.push(c.raddrEnc.kind & 0x03);
+                if (c.raddrEnc.kind === 3) out.push(c.raddrEnc.bytes.length);
+                pushBytes(out, c.raddrEnc.bytes);
+                pushU16(out, c.rport);
+            }
+        }
+
+        if (out.length > MAX_Z1_BYTES) return null;
+        return COMPACT_SIGNAL_PREFIX + bytesToBase64Url(new Uint8Array(out));
+    }
+
+    function decodeZ1(b64url) {
+        if (typeof b64url !== "string" || !b64url || !B64URL_RE.test(b64url)) {
+            throw z1Error("bad_base64url", typeof b64url === "string" ? b64url.length : 0);
+        }
+        var bytes;
+        try {
+            bytes = base64UrlToBytes(b64url);
+        } catch (_) {
+            throw z1Error("bad_base64url", b64url.length);
+        }
+        var total = bytes.length;
+        if (total < 1 + 16 + 32 + 3 || total > MAX_Z1_BYTES) {
+            throw z1Error("bad_length", total);
+        }
+        var offset = 0;
+
+        function need(n) {
+            if (offset + n > total) throw z1Error("truncated", total);
+        }
+        function readU8() {
+            need(1);
+            return bytes[offset++];
+        }
+        function readU16() {
+            need(2);
+            var v = (bytes[offset] << 8) | bytes[offset + 1];
+            offset += 2;
+            return v;
+        }
+        function readU32() {
+            need(4);
+            var v = (
+                (bytes[offset] * 0x1000000) +
+                ((bytes[offset + 1] << 16) | (bytes[offset + 2] << 8) | bytes[offset + 3])
+            );
+            offset += 4;
+            return v;
+        }
+        function readAscii(len) {
+            need(len);
+            var s = "";
+            for (var i = 0; i < len; i++) {
+                var b = bytes[offset + i];
+                if (b < 0x21 || b > 0x7e) throw z1Error("bad_ascii", total);
+                s += String.fromCharCode(b);
+            }
+            offset += len;
+            return s;
+        }
+        function readAddr(kind) {
+            if (kind === 0) {
+                need(4);
+                var ip4 = bytes[offset] + "." + bytes[offset + 1] + "." + bytes[offset + 2] + "." + bytes[offset + 3];
+                offset += 4;
+                return ip4;
+            }
+            if (kind === 1) {
+                need(16);
+                var ip6 = formatIpv6Bytes(bytes, offset);
+                offset += 16;
+                return ip6;
+            }
+            if (kind === 2) {
+                need(16);
+                var mdns = formatUuidBytes(bytes, offset) + ".local";
+                offset += 16;
+                return mdns;
+            }
+            if (kind === 3) {
+                var hLen = readU8();
+                if (hLen === 0) throw z1Error("bad_host_len", total);
+                need(hLen);
+                var host = utf8Decode(bytes.subarray(offset, offset + hLen));
+                offset += hLen;
+                if (!host || /\s/.test(host)) throw z1Error("bad_host", total);
+                return host;
+            }
+            throw z1Error("bad_addr_kind", total);
+        }
+
+        var header = readU8();
+        var version = header & 0x03;
+        if (version !== Z1_VERSION) throw z1Error("bad_version", total);
+        var isAnswer = (header & 0x04) !== 0;
+        var setupCode = (header >> 3) & 0x03;
+        if (setupCode === 3) throw z1Error("bad_setup", total);
+        if (!isAnswer && setupCode !== 0) throw z1Error("offer_requires_actpass", total);
+        if (isAnswer && setupCode !== 1 && setupCode !== 2) throw z1Error("answer_forbids_actpass", total);
+        var hasExt = (header & 0x20) !== 0;
+        var hasSctpPort = (header & 0x40) !== 0;
+        var hasMaxMsg = (header & 0x80) !== 0;
+
+        need(16);
+        var senderId = formatUuidBytes(bytes, offset);
+        offset += 16;
+
+        need(32);
+        var fpParts = new Array(32);
+        for (var fi = 0; fi < 32; fi++) {
+            fpParts[fi] = bytes[offset + fi].toString(16).toUpperCase().padStart(2, "0");
+        }
+        offset += 32;
+        var fingerprint = fpParts.join(":");
+
+        var sctpPort = hasSctpPort ? readU16() : Z1_DEFAULT_SCTP_PORT;
+        var maxMsgSize = hasMaxMsg ? readU32() : Z1_DEFAULT_MAX_MSG_SIZE;
+
+        var mid = Z1_DEFAULT_MID;
+        var sessionId = Z1_DEFAULT_SESSION_ID;
+        var emitIceTrickle = true;
+        var mPort = Z1_DEFAULT_M_PORT;
+        if (hasExt) {
+            var extFlags = readU8();
+            if ((extFlags & 0xf0) !== 0) throw z1Error("bad_ext_flags", total);
+            if ((extFlags & 0x01) !== 0) {
+                var midLen = readU8();
+                if (midLen === 0) throw z1Error("bad_mid_len", total);
+                mid = readAscii(midLen);
+            }
+            if ((extFlags & 0x02) !== 0) {
+                var sLen = readU8();
+                if (sLen === 0) throw z1Error("bad_sess_len", total);
+                sessionId = readAscii(sLen);
+                if (!DIGITS_RE.test(sessionId)) throw z1Error("bad_sess_id", total);
+            }
+            emitIceTrickle = (extFlags & 0x04) !== 0;
+            if ((extFlags & 0x08) !== 0) {
+                mPort = readU16();
+            }
+        }
+
+        var ufragLen = readU8();
+        if (ufragLen < 4) throw z1Error("bad_ufrag_len", total);
+        var ufrag = readAscii(ufragLen);
+        if (!ICE_UFRAG_RE.test(ufrag)) throw z1Error("bad_ufrag", total);
+
+        var pwdLen = readU8();
+        if (pwdLen < 22) throw z1Error("bad_pwd_len", total);
+        var pwd = readAscii(pwdLen);
+        if (!ICE_PWD_RE.test(pwd)) throw z1Error("bad_pwd", total);
+
+        var candCount = readU8();
+        var candLines = [];
+        var allIpv6 = candCount > 0;
+        for (var ci = 0; ci < candCount; ci++) {
+            var cFlags = readU8();
+            var addrKind = cFlags & 0x03;
+            var isTcp = (cFlags & 0x04) !== 0;
+            var typCode = (cFlags >> 3) & 0x03;
+            var tcpCode = (cFlags >> 5) & 0x03;
+            var hasRel = (cFlags & 0x80) !== 0;
+            if (isTcp && tcpCode === 3) throw z1Error("bad_tcptype", total);
+            if (!isTcp && tcpCode !== 0) throw z1Error("bad_udp_tcptype", total);
+            if (addrKind !== 1) allIpv6 = false;
+
+            var fTag = readU8();
+            var foundation;
+            if ((fTag & 0x80) !== 0) {
+                if (fTag !== 0x80) throw z1Error("bad_foundation_tag", total);
+                foundation = String(readU32());
+            } else {
+                if (fTag === 0) throw z1Error("bad_foundation_len", total);
+                foundation = readAscii(fTag);
+            }
+            var priority = readU32();
+            var addr = readAddr(addrKind);
+            var port = readU16();
+            var line = "a=candidate:" + foundation + " 1 " + (isTcp ? "tcp" : "udp") +
+                " " + priority + " " + addr + " " + port + " typ " + Z1_TYP_NAMES[typCode];
+            if (hasRel) {
+                var rKind = readU8();
+                var rAddr = readAddr(rKind);
+                var rPort = readU16();
+                line += " raddr " + rAddr + " rport " + rPort;
+            }
+            if (isTcp) {
+                line += " tcptype " + Z1_TCPTYPE_NAMES[tcpCode];
+            }
+            line += " generation 0";
+            candLines.push(line);
+        }
+
+        if (offset !== total) throw z1Error("trailing_bytes", total);
+
+        var cLine = allIpv6 ? "c=IN IP6 ::" : "c=IN IP4 0.0.0.0";
+        var sdpLines = [
+            "v=0",
+            "o=- " + sessionId + " 2 IN IP4 127.0.0.1",
+            "s=-",
+            "t=0 0",
+            "a=group:BUNDLE " + mid,
+            "a=msid-semantic: WMS",
+            "m=application " + mPort + " UDP/DTLS/SCTP webrtc-datachannel",
+            cLine,
+            "a=ice-ufrag:" + ufrag,
+            "a=ice-pwd:" + pwd,
+        ];
+        if (emitIceTrickle) sdpLines.push("a=ice-options:trickle");
+        sdpLines.push("a=fingerprint:sha-256 " + fingerprint);
+        sdpLines.push("a=setup:" + Z1_SETUP_NAMES[setupCode]);
+        sdpLines.push("a=mid:" + mid);
+        sdpLines.push("a=sctp-port:" + sctpPort);
+        sdpLines.push("a=max-message-size:" + maxMsgSize);
+        for (var j = 0; j < candLines.length; j++) sdpLines.push(candLines[j]);
+
+        return {
+            type: isAnswer ? "answer" : "offer",
+            senderId: senderId,
+            sdp: sdpLines.join("\r\n") + "\r\n",
+        };
+    }
 
     function encodeRawSignal(type, sdp) {
         return SIGNAL_PREFIX + JSON.stringify({
@@ -382,9 +1068,25 @@
             var encoded = COMPRESSED_SIGNAL_PREFIX + bytesToBase64Url(compressed);
             return encoded.length < rawSignal.length ? encoded : rawSignal;
         } catch (e) {
-            logInfo("CompressionStream unavailable, falling back to raw signal: " + (e && e.message ? e.message : e));
+            logInfo("CompressionStream unavailable, falling back to raw signal");
             return rawSignal;
         }
+    }
+
+    async function encodeSignal(payload, opts) {
+        if (opts && opts.compactZ1 === true) {
+            var z1 = encodeZ1(payload.type, payload.senderId, payload.sdp);
+            if (z1 !== null) {
+                return z1;
+            }
+            logInfo("Z1 encode unsupported for SDP, falling back to RTCZ");
+        }
+        var raw = SIGNAL_PREFIX + JSON.stringify({
+            type: payload.type,
+            senderId: payload.senderId,
+            sdp: payload.sdp,
+        });
+        return encodeCompressedSignal(raw);
     }
 
     async function inflateSignalString(b64url) {
@@ -422,13 +1124,21 @@
 
     async function decodeSignal(raw) {
         var trimmed = String(raw || "").trim();
+        if (trimmed.indexOf(COMPACT_SIGNAL_PREFIX) === 0) {
+            return decodeZ1(trimmed.slice(COMPACT_SIGNAL_PREFIX.length));
+        }
         if (trimmed.indexOf(COMPRESSED_SIGNAL_PREFIX) === 0) {
             trimmed = await inflateSignalString(trimmed.slice(COMPRESSED_SIGNAL_PREFIX.length));
         }
         if (!trimmed || trimmed.indexOf(SIGNAL_PREFIX) !== 0) {
-            throw new Error("Invalid signaling payload: missing " + SIGNAL_PREFIX + " prefix");
+            throw new Error("Invalid signaling payload: missing prefix");
         }
-        var parsed = JSON.parse(trimmed.slice(SIGNAL_PREFIX.length));
+        var parsed;
+        try {
+            parsed = JSON.parse(trimmed.slice(SIGNAL_PREFIX.length));
+        } catch (_) {
+            throw new Error("Invalid signaling payload: bad JSON (len=" + trimmed.length + ")");
+        }
         if (!parsed || (parsed.type !== "offer" && parsed.type !== "answer")) {
             throw new Error("Invalid signaling payload: bad type");
         }
@@ -983,7 +1693,8 @@
     // ── Public API ──
 
     async function createOffer(opts) {
-        var preferMyceliumV6 = normalizePreferMycelium(opts);
+        var sigOpts = normalizeSignalOpts(opts);
+        var preferMyceliumV6 = sigOpts.preferMyceliumV6;
         var myConnId = ++currentConnId;
         try {
             var cert = preferMyceliumV6 ? await getOrCreateMyceliumCert() : null;
@@ -1008,10 +1719,15 @@
                 throw new Error("Missing localDescription SDP after ICE gathering");
             }
             var raw = encodeRawSignal("offer", pc.localDescription.sdp);
-            var encoded = await encodeCompressedSignal(raw);
+            var encoded = await encodeSignal(
+                { type: "offer", senderId: SENDER_ID, sdp: pc.localDescription.sdp },
+                sigOpts
+            );
             logInfo(
-                "Offer created (raw=" + raw.length + "B encoded=" + encoded.length +
-                "B gatherMs=" + phaseMetrics.gatherMs +
+                "Offer created (fmt=" + signalFormatTag(encoded) +
+                " raw=" + raw.length + "B encoded=" + encoded.length +
+                "B cands=" + phaseMetrics.candidateCount +
+                " gatherMs=" + phaseMetrics.gatherMs +
                 " connId=" + myConnId +
                 " preferMyceliumV6=" + preferMyceliumV6 +
                 " senderId=" + SENDER_ID.slice(0, 8) + ")"
@@ -1026,7 +1742,8 @@
     }
 
     async function acceptOffer(offerStr, opts) {
-        var preferMyceliumV6 = normalizePreferMycelium(opts);
+        var sigOpts = normalizeSignalOpts(opts);
+        var preferMyceliumV6 = sigOpts.preferMyceliumV6;
         var myConnId = ++currentConnId;
         try {
             var payload = await decodeSignal(offerStr);
@@ -1068,10 +1785,15 @@
                 throw new Error("Missing localDescription SDP after ICE gathering");
             }
             var raw = encodeRawSignal("answer", pc.localDescription.sdp);
-            var encoded = await encodeCompressedSignal(raw);
+            var encoded = await encodeSignal(
+                { type: "answer", senderId: SENDER_ID, sdp: pc.localDescription.sdp },
+                sigOpts
+            );
             logInfo(
-                "Answer created (raw=" + raw.length + "B encoded=" + encoded.length +
-                "B gatherMs=" + phaseMetrics.gatherMs +
+                "Answer created (fmt=" + signalFormatTag(encoded) +
+                " raw=" + raw.length + "B encoded=" + encoded.length +
+                "B cands=" + phaseMetrics.candidateCount +
+                " gatherMs=" + phaseMetrics.gatherMs +
                 " connId=" + myConnId +
                 " preferMyceliumV6=" + preferMyceliumV6 +
                 " senderId=" + SENDER_ID.slice(0, 8) + ")"
