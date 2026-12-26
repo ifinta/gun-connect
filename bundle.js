@@ -333,7 +333,7 @@ var APP_VERSION = ${JSON.stringify(version)};
 
 // Cache version — it changes through every new software version and
 // the constant at the end will be changes by developer only, if it is a need...
-const CACHE_NAME = APP_VERSION+'-SW-v0.24.02';
+const CACHE_NAME = APP_VERSION+'-SW-v0.24.03';
 function _ts() {
     const d = new Date();
     return d.getFullYear()
