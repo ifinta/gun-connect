@@ -5,22 +5,15 @@
 ## GitHub Pages deploy — eljárás új app felhúzásához
 
 Minta: `gun-connect`, `admin`, `proof-of-zsozso`. GH Pages URL ugyanaz mint a
-live, csak `ifinta.github.io/<prefix>/` alatt. Prefix ugyanaz mindkettő
-esetén (itt `gun-connect`), kivéve ha az app neve ütközik egy meglévő repo-val
-— pl. `proof-of-zsozso` GH Pages prefixe `proof-of-zsozso-dioxus` a régi
-monolit miatt.
+live, csak `ifinta.github.io/<prefix>/` alatt (`admin`, `gun-connect`,
+`proof-of-zsozso`).
 
 ### Lokálisan (egyszer per app)
 
 1. **`build.sh`** — `-ghpages` flag támogatás:
    - `GHPAGES=false` arg parser, `APP_VERSION` infix `-gh-` vagy `-app-`.
-   - `if [ -z "${CI:-}" ]` guard a `sync-bridges.sh` köré (CI-ben a
-     bridge fájlok már a repo-ban vannak, a sibling repo nincs meg).
-   - `node bundle.js` ELŐTT `if $GHPAGES; then` blokk, sed-del patcheli:
-     - `sw.js` → `var __BASE_PREFIX = '/<prefix>/';`
-     - `index.html` → `let PREFIX = "<prefix>";`
-     - `manifest.json` → `"id"` / `"start_url"` / `"scope"` = `/<prefix>/`
-   - Egyszeres quote-okat `'"'"'` szekvenciával escape-eld (lásd admin).
+   - Shared JS/WASM assets staged from `js-common/`, `js-gundb/`, and `js-store/` `git subtree` directories flat into `${DIST_DIR}/` (excluding build-only `js-common/bundle.js`).
+   - `node js-common/bundle.js "${DIST_DIR}" deploy "${PREFIX}"` bundles runtime assets into `index.html` and copies `sw.js`.
 2. **`.github/workflows/deploy.yml`** — másolás gun-connect-ből, csak az
    `upload-pages-artifact` lépés `path:` sorát kell az app deploy mappájára
    cserélni (`deploy/<prefix>`).
@@ -57,8 +50,8 @@ npx serve deploy/ -l 8080   # → http://localhost:8080/<prefix>/
 
 ## LOG rendszer — peer-review pontok (2026-04)
 
-Kanonikus forrás: `../store/log_bridge.template.js` + `../store/sw.template.js`,
-alkalmazás-specifikus render: `./sync-bridges.sh`.
+Kanonikus forrás: `js-common/log_bridge.js` (`git subtree`, `window.__LOG_CONFIG`
+paraméterezéssel az `index.html`-ben); `sw.js` per-app.
 
 Sor-formátum (grep-barát):
 `YYYY-MM-DD HH:MM:SS.MMM APP:<app> LL:<level> <szöveg>` — `<level>` ∈ {LOG, ERR, SW, SWE}.
@@ -104,19 +97,16 @@ The architecture and critical logic of this project are the results of human-led
 
 ## Code Structure Vision
 
-**Current (Phase 1):** 6 PWA apps + 4 shared Rust libraries, all as Cargo git dependencies. Relay management logic (publish, discover, types, helpers) consolidated into `zsozso-ledger::relay` module — both admin and gun-connect delegate to it.
+**Current (Phase 1+2):** 6 PWA apps + 4 shared Rust libraries (Cargo git deps) + 3 shared JS/WASM subtree repos (`js-common`, `js-gundb`, `js-store`). Relay management logic consolidated into `zsozso-ledger::relay`, and shared Dioxus UI components (`P2pConnectButton`, `LanguageSelector`, `UiError`) live in `zsozso-common` (`--features ui`).
 
-**Next (Phase 2):** Extract reusable **Dioxus UI components** into shared git libraries. Dioxus follows the React component model — this makes components naturally shareable across apps. Examples: auth gate, settings panel, key management UI, log viewer, tab bar.
-
-**Later (Phase 3):** Libraries will be published as open source alongside gun-connect. Add **Soroban smart contract** projects to the ecosystem. Two drafts already exist:
+**Later (Phase 3):** Expand shared UI components (auth gate, settings panel, key management UI, log viewer, tab bar), publish libraries as open source alongside `gun-connect`, and maintain the Soroban smart contract project:
 - `proof-of-zsozso-sc` — a vault SC for ZSOZSO token locking on Stellar Mainnet
-- `zsozso-sc` — a template SC (first working draft, testnet ping/upgrade/admin)
 
 ---
 
 ## Near-Term Targets
 
-- **LOG:** Every app sends logs to admin. Admin collects, filters, and displays logs from all apps. Concept still being explored — some ideas exist, needs iteration.
+- **LOG:** ~~Every app sends logs to admin.~~ (Done via offline WebRTC P2P `P2pConnectButton`: clipboard `ZSOZSO_RTCZ:`/`ZSOZSO_RTC:` + compact `Z1:` QR signaling, Mycelium `400::/7` persistent ECDSA P-256 DTLS certs in `zsozso_rtc_meta`, `deflate-raw` compressed DataChannel batches, and `__zsozso_log_probe` shared-storage safety gate.)
 - **GUN relay sharing:** `gun-connect` app manages relay discovery + sharing between apps/users. Relay discovery (3-phase XDR scanning) and publishing (ManageData transactions) now live in `zsozso-ledger::relay`. Both admin and gun-connect use thin wrappers that adapt Dioxus Signals to the library's callback interface. The `Ledger` trait now also exposes `horizon_url()` and `network_passphrase()`.
 - **MLM network:** `mlm` and `merlin` apps — build and manage the Antarctica MLM hierarchy. Merlin is the root node.
 - **Biometric sharing:** Understand and handle WebAuthn passkey sharing between PWA apps on the same device. Needs research + iteration to find a good solution.
@@ -228,14 +218,16 @@ src/
         └── spanish.rs
 ```
 
-### JS Bridges
+### JS Bridges (via `git subtree`: `js-common/`, `js-gundb/`, `js-store/`)
 
-| Bridge | JS file | Rust module | Purpose |
-|--------|---------|-------------|---------|
-| `__gun_bridge` | `gun_bridge.js` | `db::gundb` | GUN decentralised database |
-| `__sea_bridge` | `sea_bridge.js` | `db::sea` | GUN SEA crypto |
-| `__passkey_bridge` | `passkey_bridge.js` | `store::passkey` | WebAuthn + AES-GCM |
-| `__gun_connect_log` | `log_bridge.js` | — | In-app log ring buffer |
+| Bridge | Subtree Path | Rust module | Purpose |
+|--------|--------------|-------------|---------|
+| `__gun_bridge` | `js-gundb/gun_bridge.js` (+ `gun.js`) | `db::gundb` | GUN decentralised database & P2P graph sync |
+| `__sea_bridge` | `js-gundb/sea_bridge.js` (+ `sea.js`) | `db::sea` | GUN SEA crypto |
+| `__passkey_bridge` | `js-store/passkey_bridge.js` | `store::passkey` | WebAuthn + AES-GCM |
+| `__gun_connect_log` | `js-common/log_bridge.js` (`window.__LOG_CONFIG`) | — | In-app IndexedDB log ring buffer |
+| `__webrtc_bridge` | `js-common/webrtc_bridge.js` | `zsozso_common::ui::p2p_button` | Offline WebRTC DataChannel (`Z1:` QR, `RTCZ:`/`RTC:`, Mycelium DTLS cert) |
+| `__qr_scanner_bridge` | `js-common/qr_scanner_bridge.js` (+ `zxing_reader.*`) | `zsozso_common::ui::p2p_button` | Offline camera QR scanner |
 
 ### Service Worker Update Strategy
 
