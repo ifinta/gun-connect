@@ -52,11 +52,13 @@ mkdir -p "${DIST_DIR}/assets"
 cp -r "${DX_OUT}/." "${DIST_DIR}/"
 rm -rf "${DX_OUT}"
 
-# Copy root static assets into dist (in CI there is no persistent dist/)
-cp sw.js manifest.json favicon.ico icon-192.png icon-512.png \
-   gun.js gun_bridge.js sea.js sea_bridge.js log_bridge.js \
-   passkey_bridge.js webrtc_bridge.js \
-   qr_scanner_bridge.js zxing_reader.js zxing_reader.wasm \
+# Copy app static assets and shared JS/WASM subtree runtime files flat into dist
+# (exclude build-only js-common/bundle.js from dist/)
+cp sw.js manifest.json favicon.ico icon-192.png icon-512.png "${DIST_DIR}/"
+cp js-gundb/gun.js js-gundb/gun_bridge.js js-gundb/sea.js js-gundb/sea_bridge.js \
+   js-store/passkey_bridge.js \
+   js-common/log_bridge.js js-common/webrtc_bridge.js \
+   js-common/qr_scanner_bridge.js js-common/zxing_reader.js js-common/zxing_reader.wasm \
    "${DIST_DIR}/"
 
 # Smart-contract WASM (sc-deploy/*.wasm) is embedded into the app binary at
@@ -70,8 +72,8 @@ sed -i "s|window.__APP_VERSION = '[^']*'|window.__APP_VERSION = '${APP_VERSION}'
 echo "Stamped ${DIST_DIR}/index.html"
 
 # ── 5. Bundle for deployment ─────────────────────────────────────────────────
-echo "Running: node bundle.js ${DIST_DIR} deploy ${PREFIX}"
-node bundle.js "${DIST_DIR}" deploy "${PREFIX}"
+echo "Running: node js-common/bundle.js ${DIST_DIR} deploy ${PREFIX}"
+node js-common/bundle.js "${DIST_DIR}" deploy "${PREFIX}"
 
 echo ""
 echo "Copying icons and manifest file to deploy folder"

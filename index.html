@@ -30,6 +30,7 @@
     <script>window.__APP_VERSION = 'gun-connect-dev';</script>
 
     <!-- In-app log ring buffer (must load before any console.log calls) -->
+    <script>window.__LOG_CONFIG = { appName: 'gun-connect', swLogEvent: '__GUN_CONNECT_SW_LOG', windowLogApi: '__gun_connect_log', filenamePrefix: 'gun-connect-log-' };</script>
     <script src="log_bridge.js"></script>
 
     <!-- Offline WebRTC DataChannel bridge (clipboard signaling) -->
