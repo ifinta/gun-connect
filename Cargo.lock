@@ -4327,7 +4327,7 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 [[package]]
 name = "zsozso-common"
 version = "0.1.0"
-source = "git+ssh://git@github.com/ifinta/zsozso-common.git#26467ce597f52bb793f5b00df0eb501ed8ba0e3e"
+source = "git+ssh://git@github.com/ifinta/zsozso-common.git#8f902a3504567b42ab43d96e5e905f40562069a1"
 dependencies = [
  "base64 0.22.1",
  "dioxus",
@@ -4345,7 +4345,7 @@ dependencies = [
 [[package]]
 name = "zsozso-db"
 version = "0.1.0"
-source = "git+ssh://git@github.com/ifinta/db.git#0433e4e2f4c843c925d59df520562b8daa41cdef"
+source = "git+ssh://git@github.com/ifinta/db.git#9e4b68d25b09c163aaf6e48d2b2d148d85ccd32d"
 dependencies = [
  "js-sys",
  "serde",
@@ -4383,7 +4383,7 @@ dependencies = [
 [[package]]
 name = "zsozso-store"
 version = "0.1.0"
-source = "git+ssh://git@github.com/ifinta/store.git#617af1f6181ccb17d80c6e83c09f5714c90f9cde"
+source = "git+ssh://git@github.com/ifinta/store.git#8d632e5a16b90707acac0c3c2c969b2a638ec4c0"
 dependencies = [
  "base64 0.22.1",
  "js-sys",
