@@ -48,6 +48,17 @@
     var PING_FRAME = "__ping";
     var PONG_FRAME = "__pong";
     var RTC_CONFIG = { iceServers: [] };
+    var RTC_META_DB_NAME = "zsozso_rtc_meta";
+    var RTC_META_DB_VERSION = 1;
+    var RTC_META_CERT_STORE = "certs";
+    var MYCELIUM_CERT_KEY = "mycelium_ecdsa_p256";
+    var CERT_EXPIRY_MARGIN_MS = 86400 * 1000;
+    var CERT_LIFETIME_MS = 365 * 86400 * 1000;
+
+    var cachedMyceliumCert = null;
+    var certIdbDisabled = false;
+    var certDbPromise = null;
+    var inFlightCertPromise = null;
 
     function nowMs() {
         if (typeof performance !== "undefined" && typeof performance.now === "function") {
@@ -611,15 +622,233 @@
 
     // ── PeerConnection & DataChannel wiring ──
 
+    // ── Mycelium-only persistent ECDSA P-256 RTCCertificate cache ──
+
+    function safeErrName(err) {
+        if (err && typeof err.name === "string" && err.name) {
+            return err.name.replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 40) || "Error";
+        }
+        return "Error";
+    }
+
+    function isValidCert(cert) {
+        return Boolean(
+            cert &&
+            typeof cert === "object" &&
+            typeof cert.expires === "number" &&
+            isFinite(cert.expires) &&
+            cert.expires > Date.now() + CERT_EXPIRY_MARGIN_MS
+        );
+    }
+
+    function disableCertIdb(err) {
+        if (!certIdbDisabled) {
+            certIdbDisabled = true;
+            certDbPromise = null;
+            logInfo("mycelium cert: idb-fallback errName=" + safeErrName(err));
+        }
+    }
+
+    function openCertDb() {
+        if (certIdbDisabled || typeof indexedDB === "undefined" || !indexedDB) {
+            return Promise.reject(new Error("IndexedDB unavailable"));
+        }
+        if (certDbPromise) return certDbPromise;
+        certDbPromise = new Promise(function (resolve, reject) {
+            var req;
+            try {
+                req = indexedDB.open(RTC_META_DB_NAME, RTC_META_DB_VERSION);
+            } catch (e) {
+                certDbPromise = null;
+                reject(e);
+                return;
+            }
+            req.onupgradeneeded = function () {
+                var db = req.result;
+                if (!db.objectStoreNames.contains(RTC_META_CERT_STORE)) {
+                    db.createObjectStore(RTC_META_CERT_STORE, { keyPath: "key" });
+                }
+            };
+            req.onsuccess = function () {
+                var db = req.result;
+                db.onversionchange = function () {
+                    try { db.close(); } catch (_) {}
+                    certDbPromise = null;
+                };
+                db.onclose = function () {
+                    certDbPromise = null;
+                };
+                resolve(db);
+            };
+            req.onerror = function () {
+                certDbPromise = null;
+                reject(req.error || new Error("IndexedDBOpenError"));
+            };
+            req.onblocked = function () {
+                certDbPromise = null;
+                reject(new Error("IndexedDBBlocked"));
+            };
+        });
+        return certDbPromise;
+    }
+
+    async function loadCertFromIdb() {
+        if (certIdbDisabled) return null;
+        try {
+            var db = await openCertDb();
+            var row = await new Promise(function (resolve, reject) {
+                var tx;
+                try {
+                    tx = db.transaction(RTC_META_CERT_STORE, "readonly");
+                } catch (e) {
+                    reject(e);
+                    return;
+                }
+                var settled = false;
+                function fail(err) {
+                    if (!settled) {
+                        settled = true;
+                        reject(err || new Error("IndexedDBReadError"));
+                    }
+                }
+                tx.onerror = function () { fail(tx.error); };
+                tx.onabort = function () { fail(tx.error || new Error("AbortError")); };
+                var req;
+                try {
+                    req = tx.objectStore(RTC_META_CERT_STORE).get(MYCELIUM_CERT_KEY);
+                } catch (e) {
+                    fail(e);
+                    return;
+                }
+                req.onsuccess = function () {
+                    if (!settled) {
+                        settled = true;
+                        resolve(req.result || null);
+                    }
+                };
+                req.onerror = function () { fail(req.error); };
+            });
+            return row && isValidCert(row.cert) ? row.cert : null;
+        } catch (e) {
+            disableCertIdb(e);
+            return null;
+        }
+    }
+
+    async function saveCertToIdb(cert) {
+        if (certIdbDisabled || !isValidCert(cert)) return;
+        try {
+            var db = await openCertDb();
+            await new Promise(function (resolve, reject) {
+                var tx;
+                try {
+                    tx = db.transaction(RTC_META_CERT_STORE, "readwrite");
+                } catch (e) {
+                    reject(e);
+                    return;
+                }
+                var settled = false;
+                function fail(err) {
+                    if (!settled) {
+                        settled = true;
+                        reject(err || new Error("IndexedDBWriteError"));
+                    }
+                }
+                tx.oncomplete = function () {
+                    if (!settled) {
+                        settled = true;
+                        resolve();
+                    }
+                };
+                tx.onerror = function () { fail(tx.error); };
+                tx.onabort = function () { fail(tx.error || new Error("AbortError")); };
+                try {
+                    var req = tx.objectStore(RTC_META_CERT_STORE).put({
+                        key: MYCELIUM_CERT_KEY,
+                        cert: cert,
+                        expires: cert.expires,
+                        updatedAt: Date.now(),
+                    });
+                    req.onerror = function () { fail(req.error); };
+                } catch (e) {
+                    fail(e);
+                }
+            });
+        } catch (e) {
+            disableCertIdb(e);
+        }
+    }
+
+    function getOrCreateMyceliumCert() {
+        if (isValidCert(cachedMyceliumCert)) {
+            logInfo("mycelium cert: hit-mem");
+            return Promise.resolve(cachedMyceliumCert);
+        }
+        if (inFlightCertPromise) {
+            return inFlightCertPromise;
+        }
+        inFlightCertPromise = (async function () {
+            var stored = await loadCertFromIdb();
+            if (stored) {
+                cachedMyceliumCert = stored;
+                logInfo("mycelium cert: hit-idb");
+                return stored;
+            }
+            if (
+                typeof RTCPeerConnection !== "function" ||
+                typeof RTCPeerConnection.generateCertificate !== "function"
+            ) {
+                logInfo("mycelium cert: ephemeral-fallback");
+                return null;
+            }
+            var cert;
+            try {
+                // W3C WebRTC spec: `expires` is a relative duration in ms (max 365 days).
+                cert = await RTCPeerConnection.generateCertificate({
+                    name: "ECDSA",
+                    namedCurve: "P-256",
+                    expires: CERT_LIFETIME_MS,
+                });
+            } catch (e) {
+                logError("mycelium cert: ephemeral-fallback errName=" + safeErrName(e));
+                return null;
+            }
+            if (!isValidCert(cert)) {
+                logInfo("mycelium cert: ephemeral-fallback");
+                return null;
+            }
+            cachedMyceliumCert = cert;
+            logInfo("mycelium cert: generated");
+            await saveCertToIdb(cert);
+            return cert;
+        })();
+        return inFlightCertPromise.finally(function () {
+            inFlightCertPromise = null;
+        });
+    }
+
     function ensureWebRtc() {
         if (typeof RTCPeerConnection === "undefined") {
             throw new Error("RTCPeerConnection is not supported in this browser");
         }
     }
 
-    function createPeerConnection(myConnId) {
+    function createPeerConnection(myConnId, cert) {
         ensureWebRtc();
-        var pc = new RTCPeerConnection(RTC_CONFIG);
+        var pc;
+        if (cert) {
+            try {
+                pc = new RTCPeerConnection({ iceServers: [], certificates: [cert] });
+            } catch (e) {
+                if (cert === cachedMyceliumCert) {
+                    cachedMyceliumCert = null;
+                }
+                logError("mycelium cert: ephemeral-fallback errName=" + safeErrName(e));
+                pc = new RTCPeerConnection(RTC_CONFIG);
+            }
+        } else {
+            pc = new RTCPeerConnection(RTC_CONFIG);
+        }
 
         pc.onicecandidateerror = function (evt) {
             if (pc !== currentPc || myConnId !== currentConnId) return;
@@ -757,13 +986,17 @@
         var preferMyceliumV6 = normalizePreferMycelium(opts);
         var myConnId = ++currentConnId;
         try {
+            var cert = preferMyceliumV6 ? await getOrCreateMyceliumCert() : null;
+            if (myConnId !== currentConnId) {
+                throw new Error("Superseded by newer signaling request");
+            }
             teardown(null);
             lastTeardownReason = null;
             inbox = [];
             resetMetrics(myConnId, "initiator", preferMyceliumV6);
             setState("waiting", "initiator", "creating offer preferMyceliumV6=" + preferMyceliumV6);
 
-            var pc = createPeerConnection(myConnId);
+            var pc = createPeerConnection(myConnId, cert);
             var dc = pc.createDataChannel(CHANNEL_LABEL, { ordered: true });
             attachDataChannel(pc, dc, myConnId);
 
@@ -804,6 +1037,11 @@
                 throw new Error("Cannot accept our own offer");
             }
 
+            var cert = preferMyceliumV6 ? await getOrCreateMyceliumCert() : null;
+            if (myConnId !== currentConnId) {
+                throw new Error("Superseded by newer signaling request");
+            }
+
             teardown(null);
             lastTeardownReason = null;
             inbox = [];
@@ -815,7 +1053,7 @@
                 "accepting offer from " + payload.senderId.slice(0, 8) + " preferMyceliumV6=" + preferMyceliumV6
             );
 
-            var pc = createPeerConnection(myConnId);
+            var pc = createPeerConnection(myConnId, cert);
             pc.ondatachannel = function (evt) {
                 if (pc !== currentPc || myConnId !== currentConnId) return;
                 attachDataChannel(pc, evt.channel, myConnId);
