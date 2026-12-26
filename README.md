@@ -38,11 +38,12 @@ The architecture and critical logic of this project are the results of human-led
 git clone git@github.com:ifinta/gun-connect.git
 cd gun-connect
 
-# Dev server with hot-reload
-dx serve --platform web
-
-# Release build
+# Release build (stages JS/WASM subtrees and generates index.html, app.html, sw.js)
 ./build.sh
+
+# Serve locally
+python3 -m http.server 8080 --directory deploy
+# → http://localhost:8080/gun-connect/
 
 # Dry run
 ./build.sh --dry
