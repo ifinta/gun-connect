@@ -2,10 +2,18 @@
 
 PWA app for connecting a GUN relay node to a mobile device. Manages GUN database relay configuration and connectivity. Part of the [Iceberg Protocol](https://zsozso.info) ecosystem, built with Rust and [Dioxus](https://dioxuslabs.com/). Runs as a PWA in the browser via WebAssembly.
 
+The architecture and critical logic of this project are the results of human-led AI-assisted engineering. This unique workflow ensures industrial-grade reliability and accelerated deployment.
+
 ## Tabs
 
 - **Info** — Public key QR code display, relay connection status, app version
-- **Settings** — Key management, biometric/PIN, language, GUN DB secret, GUN relay URL configuration, persistence
+- **Settings** — Offline P2P WebRTC sync (`Log Sync` & two-way `GunDB Sync`), key management, biometric/PIN, language, GUN DB secret, GUN relay URL configuration, persistence
+
+## Offline P2P Sync & Shared JS/WASM Subtrees
+
+- **WebRTC P2P (`P2pConnectButton`):** Clipboard (`ZSOZSO_RTCZ:` / `ZSOZSO_RTC:`) and compact QR (`Z1:`) handshakes with optional Mycelium IPv6 (`400::/7`) fast-path and persistent ECDSA P-256 DTLS certs, plus `deflate-raw`-compressed DataChannel batch streaming for Log Sync and GunDB Sync.
+- **Logging (`window.__LOG_CONFIG`):** `index.html` defines `window.__LOG_CONFIG` (`appName: 'gun-connect'`, `swLogEvent: '__GUN_CONNECT_SW_LOG'`, `windowLogApi: '__gun_connect_log'`, `filenamePrefix: 'gun-connect-log-'`) immediately before loading `log_bridge.js`.
+- **Vendored subtrees:** `js-common/`, `js-gundb/`, and `js-store/`. `build.sh` copies runtime assets flat into `dist/gun-connect/` (excluding `bundle.js`) and runs `node js-common/bundle.js`.
 
 ## Installation
 
@@ -49,4 +57,4 @@ Prerequisites: `rustup target add wasm32-unknown-unknown` and `cargo install dio
 - [db](https://github.com/ifinta/db) — GUN.js database (Cargo git dep)
 - [ledger](https://github.com/ifinta/ledger) — Stellar blockchain (Cargo git dep)
 - [store](https://github.com/ifinta/store) — Encrypted persistence (Cargo git dep)
-- [zsozso-sc](https://github.com/ifinta/zsozso-sc) — Soroban smart contracts
+- [js-common](https://github.com/ifinta/js-common), [js-gundb](https://github.com/ifinta/js-gundb), [js-store](https://github.com/ifinta/js-store) — Shared JS/WASM subtrees
