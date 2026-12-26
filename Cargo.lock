@@ -4327,7 +4327,7 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 [[package]]
 name = "zsozso-common"
 version = "0.1.0"
-source = "git+ssh://git@github.com/ifinta/zsozso-common.git#8f902a3504567b42ab43d96e5e905f40562069a1"
+source = "git+ssh://git@github.com/ifinta/zsozso-common.git#7998ae34bf1c3d90383a8fc04cae3c96cceed0e4"
 dependencies = [
  "base64 0.22.1",
  "dioxus",
@@ -4345,7 +4345,7 @@ dependencies = [
 [[package]]
 name = "zsozso-db"
 version = "0.1.0"
-source = "git+ssh://git@github.com/ifinta/db.git#9e4b68d25b09c163aaf6e48d2b2d148d85ccd32d"
+source = "git+ssh://git@github.com/ifinta/db.git#4eaf606456b897ea1a317a7effed90705e19dade"
 dependencies = [
  "js-sys",
  "serde",
@@ -4359,7 +4359,7 @@ dependencies = [
 [[package]]
 name = "zsozso-ledger"
 version = "0.1.0"
-source = "git+ssh://git@github.com/ifinta/ledger.git#55b424bcc8c6c9b56b3f4d4884ea3d6cbb73bffe"
+source = "git+ssh://git@github.com/ifinta/ledger.git#cb1f07b00823bc66e53321f0e1a89dc59ae9d7b1"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -4383,7 +4383,7 @@ dependencies = [
 [[package]]
 name = "zsozso-store"
 version = "0.1.0"
-source = "git+ssh://git@github.com/ifinta/store.git#8d632e5a16b90707acac0c3c2c969b2a638ec4c0"
+source = "git+ssh://git@github.com/ifinta/store.git#6e3c989395b6bcb7eb8269c76791329b49b3df41"
 dependencies = [
  "base64 0.22.1",
  "js-sys",
